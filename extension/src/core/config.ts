@@ -63,6 +63,12 @@ export const DEFAULT_CONTEST_FOLDERS: Record<string, string> = {
 };
 
 export const DEFAULT_SUBMIT_LANGUAGES: Record<string, Record<string, string[]>> = {
+  // CSES: matched against "<language> <option>", e.g. "C++ C++20".
+  cses: {
+    cpp: ['C\\+\\+ ?23', 'C\\+\\+ ?20', 'C\\+\\+ ?17', 'C\\+\\+'],
+    c: ['^C\\b(?!\\+)'],
+    python: ['PyPy ?3', 'CPython ?3', 'Python ?3'],
+  },
   codeforces: {
     cpp: ['G\\+\\+ ?23', 'G\\+\\+ ?20', 'G\\+\\+ ?17', 'G\\+\\+'],
     c: ['GCC C11', 'C11', '\\bC\\b'],

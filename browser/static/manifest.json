@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "cp2",
   "version": "0.4.0",
-  "description": "Sends samples, contests and submissions from Codeforces, AtCoder, DMOJ, QOJ, oj.uz and ORAC (or any page, via the toolbar icon) to cp2 in VS Code.",
+  "description": "Sends samples, contests and submissions from Codeforces, AtCoder, DMOJ, CSES, Library Checker, QOJ, oj.uz and ORAC (or any page, from the toolbar) to cp2 in VS Code.",
   "minimum_chrome_version": "116",
   "icons": {
     "16": "icons/icon16.png",
@@ -11,7 +11,8 @@
     "128": "icons/icon128.png"
   },
   "action": {
-    "default_title": "cp2: send this problem to VS Code",
+    "default_title": "cp2",
+    "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png"
@@ -36,6 +37,10 @@
     "*://qoj.ac/*",
     "*://oj.uz/*",
     "*://orac2.info/*",
+    "*://cses.fi/*",
+    "*://judge.yosupo.jp/*",
+    "*://v3.api.judge.yosupo.jp/*",
+    "*://storage.googleapis.com/v2-prod-library-checker-data-public/*",
     "*://static.oj.uz/*",
     "http://127.0.0.1/*",
     "<all_urls>"
@@ -49,7 +54,9 @@
         "*://dmoj.ca/*",
         "*://qoj.ac/*",
         "*://oj.uz/*",
-        "*://orac2.info/*"
+        "*://orac2.info/*",
+        "*://cses.fi/*",
+        "*://judge.yosupo.jp/*"
       ],
       "js": [
         "content.js"

@@ -1,0 +1,188 @@
+:root {
+  --bg: #ffffff;
+  --fg: #1f2328;
+  --muted: #656d76;
+  --line: #d8dee4;
+  --hover: #f3f4f6;
+  --chip: #eef1f4;
+  --accent: #0969da;
+  --ok: #1a7f37;
+  --err: #cf222e;
+  --warn: #9a6700;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1f2328;
+    --fg: #e6edf3;
+    --muted: #8d96a0;
+    --line: #373e47;
+    --hover: #2d333b;
+    --chip: #2d333b;
+    --accent: #4493f8;
+    --ok: #3fb950;
+    --err: #f85149;
+    --warn: #d29922;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  width: 330px;
+  background: var(--bg);
+  color: var(--fg);
+  font: 13px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+.conn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 12px 7px;
+  font-weight: 600;
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+
+.conn.on .dot {
+  background: var(--ok);
+}
+
+.conn.off .dot {
+  background: var(--err);
+}
+
+.conn .sub {
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.hint {
+  margin: -2px 12px 8px 27px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.info {
+  padding: 2px 12px 9px;
+  border-bottom: 1px solid var(--line);
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 58px 1fr;
+  gap: 6px;
+  padding: 2px 0;
+}
+
+.label {
+  color: var(--muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding-top: 2px;
+}
+
+.value {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.value .name {
+  font-weight: 600;
+}
+
+.value .detail {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.chip {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--chip);
+  font: 11px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: nowrap;
+}
+
+.menu {
+  padding: 4px 0;
+}
+
+.item {
+  display: grid;
+  grid-template-columns: 20px 1fr;
+  width: 100%;
+  padding: 6px 12px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.item:hover:not(:disabled),
+.item:focus-visible {
+  background: var(--hover);
+  outline: none;
+}
+
+.item:disabled {
+  cursor: default;
+}
+
+.item:disabled .text,
+.item:disabled .icon {
+  opacity: 0.5;
+}
+
+.item .icon {
+  color: var(--accent);
+  font-size: 13px;
+}
+
+.item .text {
+  overflow-wrap: anywhere;
+}
+
+.item .why {
+  grid-column: 2;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.item.busy .text::after {
+  content: ' …';
+}
+
+.result {
+  margin: 0;
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+.result.ok {
+  color: var(--ok);
+}
+
+.result.err {
+  color: var(--err);
+}
+
+.result.wait {
+  color: var(--muted);
+}

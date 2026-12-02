@@ -801,9 +801,20 @@ describe('integrations', () => {
     s = await h.state();
     assert.match(s.importBtn.label, /^Import · 2261 B1/);
     assert.match(s.importBtn.note ?? '', /Linked to 2261 A.*2261 B1 instead/);
+    assert.ok(s.cases.some((c) => c.key === mine), 'the hand-made case is back from the undo above');
     await h.integ.doImport(z);
     s = await h.state();
     assert.match(s.importBtn.label, /^Re-import · 2261 B1/);
+    assert.ok(!s.cases.some((c) => c.origin === 'manual'), "linking to another problem clears the old problem's own cases");
+    assert.equal(s.cases.filter((c) => c.origin === 'imported').length, 2);
+    await h.c.onMessage({ type: 'undo', file: z });
+    s = await h.state();
+    assert.ok(s.cases.some((c) => c.key === mine), 'undo brings them back');
+    assert.deepEqual(
+      s.cases.filter((c) => c.origin === 'imported').map((c) => c.input.text),
+      ['1\n', '2\n'],
+      "with the new problem's samples",
+    );
     const zidx = (await h.c.indexFor(await h.c.storeFor(z))).data;
     assert.equal(zidx.bindings['codeforces:2261:A'], undefined, 'old link removed');
     assert.equal(zidx.bindings['codeforces:2261:B1'], 'old/z.cpp');
@@ -893,6 +904,85 @@ describe('integrations', () => {
     await fake.commands.get('cp2._bridgeEvent')!({ type: 'focus', focus: { problem: null, contest: contest(true) } });
     assert.ok(fs.existsSync(path.join(folder, 'a.cpp')));
     assert.ok(fs.existsSync(path.join(folder, 'b1.cpp')));
+    h.c.dispose();
+    h.integ.dispose();
+  });
+});
+
+describe('clear and crashes', () => {
+  const CRASHY = '#include <cstdio>\n#include <vector>\nstd::vector<int> v(3);\nint get(int i) { return v[i] * 2; }\nvoid boom(int *p) { *p = 1; }\nint main() {\n  int n;\n  if (scanf("%d", &n) != 1) return 0;\n  if (n < 0) boom(nullptr);\n  printf("%d\\n", get(n));\n}\n';
+  const gdbHere = (() => {
+    try {
+      return require('node:child_process').spawnSync('gdb', ['--version']).status === 0;
+    } catch {
+      return false;
+    }
+  })();
+
+  it('Clear removes only your own cases; undo brings them back', async () => {
+    const root = await mkws({ 'q/a.cpp': DOUBLE, 'q/in': '5\n', 'q/ans': '10\n' });
+    const h = harness(root);
+    const f = path.join(root, 'q/a.cpp');
+    await h.c.setActive(f);
+    await (await h.c.getProblem(f)).replaceImported([{ input: '1\n', output: '2\n' }]);
+    await h.c.onMessage({ type: 'showFiles', names: ['in'], show: true });
+    await h.c.onMessage({ type: 'addCase' });
+    await h.c.onMessage({ type: 'addCase' });
+    const origins = async () => (await h.state()).cases.map((c) => c.origin).sort();
+    assert.deepEqual(await origins(), ['file', 'imported', 'manual', 'manual']);
+    h.posts.length = 0;
+    await h.c.onMessage({ type: 'clearCases' });
+    assert.deepEqual(await origins(), ['file', 'imported']);
+    assert.ok(h.posts.some((m) => m.type === 'notice' && m.text === 'Cleared 2 cases' && m.action === 'undo'));
+    await h.c.onMessage({ type: 'undo', file: f });
+    assert.deepEqual(await origins(), ['file', 'imported', 'manual', 'manual']);
+    h.c.dispose();
+    h.integ.dispose();
+  });
+
+  it('a runtime error says where: from the sanitizer report, or a rerun under gdb', async () => {
+    const root = await mkws({ 'r/a.cpp': CRASHY, 'r/b.cpp': CRASHY });
+    const h = harness(root);
+    const a = path.join(root, 'r/a.cpp');
+    await h.c.setActive(a);
+    await h.c.onMessage({ type: 'setting', patch: { flags: '-std=gnu++17 -g -O0 -fsanitize=address,undefined -fno-sanitize-recover=all' } });
+    await h.c.onMessage({ type: 'addCase' });
+    let s = await h.state();
+    const key = s.cases[0].key;
+    await h.c.onMessage({ type: 'edit', key, field: 'in', text: '3\n', file: a });
+    await h.c.onMessage({ type: 'runCase', key });
+    s = await h.waitFor((x) => x.cases[0].result?.verdict === 'RE');
+    const r = s.cases[0].result!;
+    assert.equal(r.solo, true, 'run on its own');
+    assert.equal(r.crash?.state, 'found');
+    assert.equal(r.crash?.line, 4);
+    assert.equal(r.crash?.func, 'get(int)');
+    assert.equal(r.crash?.kind, 'heap-buffer-overflow');
+    assert.match(r.crash?.callers ?? '', /main:10/);
+    await h.c.runAll();
+    s = await h.waitFor((x) => x.cases[0].result?.verdict === 'RE');
+    assert.equal(s.cases[0].result?.solo, undefined, 'Run all is not a solo run');
+
+    // No sanitizers: a plain segfault says nothing, so gdb reruns it.
+    const b = path.join(root, 'r/b.cpp');
+    await h.c.setActive(b);
+    await h.c.onMessage({ type: 'setting', patch: { flags: '-std=gnu++17 -g -O0' } });
+    await h.c.onMessage({ type: 'addCase' });
+    s = await h.state();
+    const kb = s.cases[0].key;
+    await h.c.onMessage({ type: 'edit', key: kb, field: 'in', text: '-1\n', file: b });
+    await h.c.runAll();
+    if (gdbHere) {
+      s = await h.waitFor((x) => x.cases[0].result?.crash?.state === 'found', 30000);
+      const c = s.cases[0].result!.crash!;
+      assert.equal(c.line, 5);
+      assert.equal(c.func, 'boom');
+      assert.equal(c.kind, 'SIGSEGV');
+      assert.match(c.callers ?? '', /main:9/);
+    } else {
+      s = await h.waitFor((x) => x.cases[0].result?.verdict === 'RE');
+      assert.equal(s.cases[0].result?.crash?.state, 'unknown');
+    }
     h.c.dispose();
     h.integ.dispose();
   });

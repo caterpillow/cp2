@@ -5,7 +5,9 @@ import { describe, it } from 'node:test';
 import { genericSamples } from '../browser/src/scrape/generic';
 import { analyzePage } from '../browser/src/scrape/page';
 import { parseDmojSubmissions } from '../browser/src/scrape/verdicts';
-import { parseContestUrl, parseProblemUrl, pdfName, pdfUrlOf, problemKey, shortProblemId } from '../shared/problemId';
+import { popupMenu } from '../browser/src/popupMenu';
+import type { PopupInfo } from '../browser/src/popupTypes';
+import { canSubmit, mySubmissionsUrl, parseContestUrl, parseProblemUrl, pdfName, pdfUrlOf, problemKey, shortProblemId, submitPageUrl } from '../shared/problemId';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { parseHTML } = require('linkedom');
 
@@ -106,5 +108,80 @@ describe('more judges', () => {
     assert.equal(rows[0].final, true);
     assert.equal(rows[0].text, 'Wrong Answer (30/100)');
     assert.equal(rows[1].status, 'judging');
+  });
+});
+
+describe('CSES and Library Checker urls', () => {
+  it('CSES: problem set, courses and contests', () => {
+    const ps = parseProblemUrl('https://cses.fi/problemset/task/1068/')!;
+    assert.deepEqual([ps.site, ps.contestId, ps.taskId, ps.url], ['cses', 'problemset', '1068', 'https://cses.fi/problemset/task/1068']);
+    assert.equal(shortProblemId(ps), 'CSES 1068');
+    // task numbers are global: a course's copy of a task is the same problem
+    const course = parseProblemUrl('https://cses.fi/alon/task/1068')!;
+    assert.equal(problemKey(course), problemKey(ps));
+    assert.equal(problemKey(ps), 'cses::1068');
+    // contest letters are not
+    const a = parseProblemUrl('https://cses.fi/637/task/a')!;
+    assert.deepEqual([a.contestId, a.taskId, a.index], ['637', 'A', 'A']);
+    assert.notEqual(problemKey(a), problemKey(parseProblemUrl('https://cses.fi/102/task/A')!));
+    assert.equal(shortProblemId(a), 'CSES 637 A');
+    assert.equal(parseContestUrl('https://cses.fi/637/list/')?.contestId, '637');
+    assert.equal(parseContestUrl('https://cses.fi/637/scores/')?.url, 'https://cses.fi/637/list/');
+    assert.equal(parseContestUrl('https://cses.fi/problemset/list/'), null);
+    assert.equal(parseContestUrl('https://cses.fi/alon/list/'), null);
+    assert.equal(parseProblemUrl('https://cses.fi/problemset/stats/1068/'), null);
+    assert.ok(canSubmit('cses'));
+    assert.equal(submitPageUrl(ps), 'https://cses.fi/problemset/submit/1068/');
+    assert.equal(submitPageUrl(a), 'https://cses.fi/637/submit/A/');
+    assert.equal(mySubmissionsUrl(course), 'https://cses.fi/alon/task/1068/');
+  });
+
+  it('Library Checker', () => {
+    const r = parseProblemUrl('https://judge.yosupo.jp/problem/point_add_range_sum')!;
+    assert.deepEqual([r.site, r.contestId, r.taskId], ['yosupo', '', 'point_add_range_sum']);
+    assert.equal(problemKey(r), 'yosupo::point_add_range_sum');
+    assert.equal(shortProblemId(r), 'LC point_add_range_sum');
+    assert.equal(canSubmit('yosupo'), false);
+    assert.equal(parseProblemUrl('https://judge.yosupo.jp/submissions/?problem=aplusb'), null);
+    assert.equal(parseProblemUrl('https://judge.yosupo.jp/problem/'), null);
+  });
+});
+
+describe('toolbar popup menu', () => {
+  const base = (over: Partial<PopupInfo> = {}): PopupInfo => ({
+    connected: true,
+    bridgeVersion: 2,
+    browser: 'Brave',
+    tab: { kind: 'problem', problem: { name: 'A. Primary Task', id: '2000 A', anonymous: false, samples: 1, interactive: false } },
+    contest: { name: 'Codeforces Round 966 (Div. 3)', id: 'CF 2000', fromTab: true },
+    current: { name: 'A. Primary Task', id: '2000 A', thisTab: false },
+    ...over,
+  });
+  const why = (items: ReturnType<typeof popupMenu>) => Object.fromEntries(items.map((i) => [i.action, i.why ?? null]));
+
+  it('everything applies on a problem page with a linked file open', () => {
+    const items = popupMenu(base(), { ok: true, status: { file: 'a.cpp', problem: '2000 A', canSubmit: true } });
+    assert.deepEqual(why(items), { import: null, writeContest: null, submit: null, setProblem: null });
+    assert.equal(items[0].label, 'Import samples into a.cpp');
+    assert.equal(items[2].label, 'Submit a.cpp to 2000 A');
+  });
+
+  it('says why an item is off', () => {
+    const off = why(popupMenu(base({ connected: false, bridgeVersion: 0 }), null));
+    assert.equal(off.import, 'VS Code is not connected');
+    assert.equal(off.submit, 'VS Code is not connected');
+    assert.equal(off.setProblem, null, 'works offline: VS Code hears about it on connect');
+    const contestPage = why(popupMenu(base({ tab: { kind: 'contest', contest: { name: 'x', id: 'CF 1', tasks: 3 } } }), { ok: true, status: { file: null, problem: null, canSubmit: false, submitNote: 'open a source file in VS Code first' } }));
+    assert.match(contestPage.import!, /contest page/);
+    assert.equal(contestPage.writeContest, null);
+    assert.match(contestPage.submit!, /open a source file/);
+    const pdf = why(popupMenu(base({ tab: { kind: 'pdf', problem: { name: 'a.pdf', id: '', anonymous: true, samples: 0, interactive: false } }, contest: null }), { ok: true, status: { file: 'x.cpp', problem: null, canSubmit: false, submitNote: "x.cpp isn't linked" } }));
+    assert.equal(pdf.import, null);
+    assert.match(pdf.writeContest!, /no contest/);
+    assert.match(pdf.submit!, /isn't linked/);
+    const old = why(popupMenu(base({ bridgeVersion: 1 }), { ok: false, message: 'update cp2-bridge' }));
+    assert.equal(old.import, null, 'old bridges still relay imports');
+    assert.match(old.writeContest!, /newer cp2-bridge/);
+    assert.equal(why(popupMenu(base({ current: { name: 'A', id: '2000 A', thisTab: true } }), null)).setProblem?.startsWith('it already is'), true);
   });
 });

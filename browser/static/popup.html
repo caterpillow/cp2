@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
+    <title>cp2</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header id="conn" class="conn"><span class="dot"></span><span id="conn-text">Connecting…</span></header>
+    <p id="conn-hint" class="hint" hidden></p>
+    <section class="info">
+      <div class="row"><span class="label">This tab</span><div id="tab" class="value">…</div></div>
+      <div class="row"><span class="label">VS Code</span><div id="vscode" class="value">…</div></div>
+    </section>
+    <nav id="menu" class="menu" role="menu"></nav>
+    <p id="result" class="result" role="status" hidden></p>
+    <script src="popup.js"></script>
+  </body>
+</html>

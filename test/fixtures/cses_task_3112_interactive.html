@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="stylesheet " type="text/css" href="/cses.css?1" id="styles">
+  <link rel="stylesheet alternate" type="text/css" href="/cses-dark.css?1" id="styles-dark">
+  <meta name="theme-color" content="white" id="theme-color">
+  <script type="application/json" id="darkmode-enabled">false</script>
+  <script src="/ui.js"></script>
+  <link rel="stylesheet" type="text/css" href="/lib/fontawesome/css/all.min.css">
+  <title>CSES - Hidden Integer</title></head>
+<body class="with-sidebar norm-width">
+  <div class="header">
+    <div>
+      <a href="/" class="logo"><img src="/logo.png?1" alt="CSES"></a>
+      <a class="menu-toggle" onclick="document.body.classList.toggle('menu-open');">
+        <i class="fas fa-bars"></i>
+      </a>
+      <div class="controls">
+                <a class="account" href="/login">Login</a>
+        <span>&mdash;</span>
+                        <a href="/darkmode" title="Toggle dark mode" onclick="return toggle_theme()"><i aria-label="Dark mode" class="fas fa-adjust"></i><span>Dark mode</span></a>
+              </div>
+    </div>
+  </div>
+  <div class="skeleton">
+  <div class="navigation">
+    <div class="title-block">
+                <h3><a href="/problemset/list/">CSES Problem Set</a></h3>
+                <h1>Hidden Integer</h1>
+        <ul class="nav">
+<li><a href="/problemset/task/3112/" class="current">Task</a></li>
+<li><a href="/problemset/stats/3112/">Statistics</a></li>
+</ul>
+    </div>
+    </div>
+
+<div class="content-wrapper">
+<div class="content">
+
+<link rel="stylesheet" href="/lib/katex/katex.min.css">
+<script defer src="/lib/katex/katex.min.js"></script>
+<script defer src="/lib/katex/contrib/copy-tex.min.js"></script>
+<script defer src="/lib/google-code-prettify/run_prettify.js"></script>
+<script>
+addEventListener("DOMContentLoaded", function (e) {
+    const mathElements = document.getElementsByClassName("math");
+    const macros = {};
+    for (let element of mathElements) {
+        katex.render(element.textContent, element, {
+            displayMode: element.classList.contains("math-display"),
+            throwOnError: false,
+            globalGroup: true,
+            macros,
+        });
+    }
+});
+</script>
+<style>
+.katex .base:last-child {
+    display: inline;
+}
+</style>
+<ul class="task-constraints">
+<li><b>Time limit:</b> 1.00 s</li>
+<li><b>Memory limit:</b> 512 MB</li>
+</ul>
+<div class="md"><p>There is a hidden integer <span class="math math-inline">x</span>. Your task is to find the value of <span class="math math-inline">x</span>.</p>
+<p>To do this, you can ask questions: you can choose an integer <span class="math math-inline">y</span> and you will be told if <span class="math math-inline">y &lt; x</span>.</p>
+<h1 id="interaction">Interaction</h1>
+<p>This is an interactive problem. Your code will interact with the grader using standard input and output. You can start asking questions right away.</p>
+<p>On your turn, you can print one of the following:</p>
+<ul>
+<li>"<span class="math math-inline">?\ y</span>", where <span class="math math-inline">1 \le y \le 10^9</span>: ask if <span class="math math-inline">y &lt; x</span>. The grader will return <code>YES</code> if <span class="math math-inline">y &lt; x</span> and <code>NO</code> otherwise.</li>
+<li>"<span class="math math-inline">!\ x</span>": report that the hidden integer is <span class="math math-inline">x</span>. Your program must terminate after this.</li>
+</ul>
+<p>Each line should be followed by a line break. You must make sure the output gets flushed after printing each line.</p>
+<h1 id="constraints">Constraints</h1>
+<ul>
+<li><span class="math math-inline">1 \le x \le 10^9</span></li>
+<li>you can ask at most <span class="math math-inline">30</span> questions of type <span class="math math-inline">?</span></li>
+</ul>
+<h1 id="example">Example</h1><pre>? 3
+YES
+? 6
+YES
+? 7
+NO
+! 7
+</pre></div>
+</div>
+
+<div class="nav sidebar">
+<h4>Interactive Problems</h4><a class="current" href="/problemset/task/3112">Hidden Integer<span class="task-score icon "></span></a><a  href="/problemset/task/3139">Hidden Permutation<span class="task-score icon "></span></a><a  href="/problemset/task/3305">K-th Highest Score<span class="task-score icon "></span></a><a  href="/problemset/task/3228">Permuted Binary Strings<span class="task-score icon "></span></a><a  href="/problemset/task/3273">Colored Chairs<span class="task-score icon "></span></a><a  href="/problemset/task/3140">Inversion Sorting<span class="task-score icon "></span></a><hr />    <h4>Your submissions</h4>
+
+    </div>
+
+
+</div>
+
+  </div>
+</body>
+</html>

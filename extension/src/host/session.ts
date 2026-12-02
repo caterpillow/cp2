@@ -1,6 +1,7 @@
 // Per-file runtime state: last results, compile state, cached texts for the sidebar.
 
 import type { DiffInfo } from '../core/compare';
+import type { CrashTrace } from '../core/crash';
 import { formatBytes, readHead } from '../core/fsutil';
 import type { ManualSession } from '../core/interactive';
 import { Problem } from '../core/store';
@@ -21,6 +22,15 @@ export interface CaseResult {
   at: number;
   /** A passing test shown while stress runs (never folds or unfolds the case). */
   live?: boolean;
+  /** From running only this case (its ▶): the sidebar folds it by the verdict even when that didn't change. */
+  solo?: boolean;
+  /** Runtime errors: where it crashed (undefined: not read yet, null: the output doesn't say). */
+  crash?: CrashTrace | null;
+  /** gdb rerun: in progress, or done (`crashError` says why it found nothing). */
+  crashLocate?: 'running' | 'done';
+  crashError?: string;
+  /** How the case was run, for a rerun under gdb. */
+  run?: { cmd: string[]; cwd: string; input: string; lang: string; timeLimitMs: number; sourceMtime: number };
 }
 
 export interface CompileState {

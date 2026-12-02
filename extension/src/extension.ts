@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { isSourceFile } from './core/lang';
 import { Controller } from './host/controller';
+import { CrashViewer } from './host/crashView';
 import { Integrations } from './host/integrations';
 import { Sidebar } from './host/sidebar';
 import { StressHost } from './host/stressHost';
@@ -15,6 +16,9 @@ export function activate(context: vscode.ExtensionContext): void {
   c.stress = new StressHost(c);
   const sidebar = new Sidebar(context, c);
   c.poster = sidebar;
+  const crashView = new CrashViewer((m) => c.log(m));
+  c.crashView = crashView;
+  context.subscriptions.push(crashView);
   const integrations = new Integrations(c, context);
   c.extras = integrations;
   context.subscriptions.push(c, integrations, vscode.window.registerWebviewViewProvider(Sidebar.viewId, sidebar, { webviewOptions: { retainContextWhenHidden: true } }));

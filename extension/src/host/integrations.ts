@@ -10,7 +10,7 @@ import { resolveSnippet, snippetVars } from '../core/snippet';
 import { Binding, Problem, Store, StoreIndex, VerdictState } from '../core/store';
 import { canSubmit, contestKey, fileStemForIndex, problemKey, ProblemRef, shortProblemId, siteLabel } from '../../../shared/problemId';
 import { samplesInSelection } from '../../../shared/pdfSelect';
-import { BridgeEvent, BridgeState, CMD_BRIDGE_ACK, CMD_BRIDGE_EVENT, CMD_BRIDGE_REQUEST, CMD_BRIDGE_SNIPPET, CMD_BRIDGE_STATE, ContestInfo, ContestTask, ProblemData, SampleTest, SubmitResult, VerdictUpdate } from '../../../shared/protocol';
+import { BridgeEvent, BridgeState, BrowserAction, CMD_BRIDGE_ACK, CMD_BRIDGE_EVENT, CMD_BRIDGE_REQUEST, CMD_BRIDGE_SNIPPET, CMD_BRIDGE_STATE, ContestInfo, ContestTask, ProblemData, SampleTest, SubmitResult, VerdictUpdate, VscodeStatus } from '../../../shared/protocol';
 import type { Controller, Extras } from './controller';
 
 function bindingFromRef(ref: ProblemRef): Binding {
@@ -177,6 +177,9 @@ export class Integrations implements Extras, vscode.Disposable {
         case 'icon':
           await this.iconImport(ev.requestId, ev.problem, ev.error);
           break;
+        case 'action':
+          await this.browserAction(ev.requestId, ev.action);
+          break;
         case 'verdict':
           await this.onVerdict(ev.update);
           break;
@@ -290,6 +293,16 @@ export class Integrations implements Extras, vscode.Disposable {
       this.decorations.set(file, undefined);
       p.meta.autoImported = false;
     }
+    let cleared = 0;
+    if (relinked) {
+      // Another problem now: the cases written for the old one go too (one undo step, so Ctrl+Z brings them back).
+      await this.c.serial(async () => {
+        if (!p.meta.cases.some((c) => c.origin !== 'imported')) return;
+        const { value } = await this.c.recordList(file, `clearing the cases of ${shortProblemId(relinked)}`, (p) => p.clearManual());
+        cleared = value;
+        this.c.dropStaleResults(file);
+      });
+    }
     if (tests.length || !data.note) {
       // Not an undo step (it also relinks the file: name, limits, verdict), but earlier steps stay undoable.
       await this.c.serial(async () => {
@@ -305,7 +318,7 @@ export class Integrations implements Extras, vscode.Disposable {
       idx.save();
       this.c.requestRender(0);
       this.updateStatusBar();
-      const msg = tests.length ? `imported ${tests.length} sample${tests.length === 1 ? '' : 's'} from ${data.name} into ${path.basename(file)}${picked.note}${relinked ? ` (unlinked from ${shortProblemId(relinked)})` : ''}` : `no samples found in ${data.name}${data.note ? `: ${data.note}` : ''}`;
+      const msg = tests.length ? `imported ${tests.length} sample${tests.length === 1 ? '' : 's'} from ${data.name} into ${path.basename(file)}${picked.note}${relinked ? ` (unlinked from ${shortProblemId(relinked)})` : ''}${clearedNote(cleared)}` : `no samples found in ${data.name}${data.note ? `: ${data.note}` : ''}`;
       if (!quiet) {
         if (!tests.length) void vscode.window.showWarningMessage(`cp2: ${msg}`);
         else vscode.window.setStatusBarMessage(`cp2: ${msg}`, 5000);
@@ -331,7 +344,7 @@ export class Integrations implements Extras, vscode.Disposable {
     let msg: string;
     if (data.interactive) msg = `${id} is interactive: linked it, samples not imported`;
     else if (!tests.length && data.note) msg = `linked ${path.basename(file)} to ${id}, but ${data.note}`;
-    else msg = `imported ${tests.length} sample${tests.length === 1 ? '' : 's'} from ${id} into ${path.basename(file)}${picked.note}${relinked ? ` (was linked to ${shortProblemId(relinked)})` : ''}`;
+    else msg = `imported ${tests.length} sample${tests.length === 1 ? '' : 's'} from ${id} into ${path.basename(file)}${picked.note}${relinked ? ` (was linked to ${shortProblemId(relinked)})` : ''}${clearedNote(cleared)}`;
     if (!quiet) {
       if (!tests.length && data.note && !data.interactive) void vscode.window.showWarningMessage(`cp2: ${msg}`);
       else vscode.window.setStatusBarMessage(`cp2: ${msg}`, 5000);
@@ -361,11 +374,72 @@ export class Integrations implements Extras, vscode.Disposable {
       ok = true;
       message = `imported into ${path.basename(file)}`;
     }
+    await this.ack(requestId, ok, message);
+  }
+
+  private async ack(requestId: string, ok: boolean, message: string, result?: unknown): Promise<void> {
     try {
-      await vscode.commands.executeCommand(CMD_BRIDGE_ACK, requestId, ok, message);
+      await vscode.commands.executeCommand(CMD_BRIDGE_ACK, requestId, ok, message, ...(result !== undefined ? [result] : []));
     } catch {
       /* bridge gone */
     }
+  }
+
+  /** The browser's toolbar popup, in the VS Code window focused last. Every action is answered with an ack. */
+  private async browserAction(requestId: string, action: BrowserAction): Promise<void> {
+    try {
+      switch (action.kind) {
+        case 'import':
+          return await this.iconImport(requestId, action.problem, action.error);
+        case 'status':
+          return await this.ack(requestId, true, '', await this.popupStatus());
+        case 'writeContest':
+          return await this.popupWriteContest(requestId, action.contest);
+        case 'submit':
+          return await this.popupSubmit(requestId);
+        default:
+          return await this.ack(requestId, false, `this cp2 doesn't know "${(action as { kind: string }).kind}" (update cp2)`);
+      }
+    } catch (e) {
+      await this.ack(requestId, false, String((e as Error)?.message ?? e));
+    }
+  }
+
+  /** What the popup shows about VS Code: the active file and the problem it's linked to. */
+  private async popupStatus(): Promise<VscodeStatus> {
+    const file = this.c.active;
+    const workspace = vscode.workspace.name;
+    if (!file) return { file: null, problem: null, canSubmit: false, submitNote: 'open a source file in VS Code first', workspace };
+    const p = await this.c.getProblem(file);
+    const b = p.meta.binding;
+    const base = path.basename(file);
+    if (!b) return { file: base, problem: null, canSubmit: false, submitNote: `${base} isn't linked to a problem yet (import its samples first)`, workspace };
+    const ok = canSubmit(b.site);
+    return { file: base, problem: shortProblemId(refFromBinding(b)), problemName: p.meta.name, problemUrl: b.url, canSubmit: ok, submitNote: ok ? undefined : `cp2 can't submit to ${siteLabel(b.site)}`, workspace };
+  }
+
+  /** Write Contest for the popup's contest. Answered right away: the folder is picked in VS Code, maybe much later. */
+  private async popupWriteContest(requestId: string, contest: ContestInfo | null): Promise<void> {
+    // The popup's tab may not have been the browser's focus yet: its contest is the one to write.
+    if (contest) this.state.focus = { ...this.state.focus, contest };
+    const c = this.state.focus.contest;
+    if (!c) return this.ack(requestId, false, 'no contest: open a contest page first');
+    await this.ack(requestId, true, `Pick the folder for ${c.name} in VS Code`);
+    this.afterStateChange();
+    await this.writeContest(undefined, false);
+  }
+
+  /** Submits the active file to the problem it's linked to (doSubmit, with its checks and messages in VS Code). */
+  private async popupSubmit(requestId: string): Promise<void> {
+    const st = await this.popupStatus();
+    const file = this.c.active;
+    if (!file || !st.canSubmit) return this.ack(requestId, false, st.submitNote ?? 'nothing to submit');
+    const started = Date.now();
+    await this.doSubmit(file);
+    // doSubmit reports problems itself; a verdict newer than the click (in queue, or already judged) means it went in.
+    const v = (await this.c.getProblem(file)).meta.verdict;
+    if (v && v.at >= started && v.text !== 'Submitting…') await this.ack(requestId, true, `submitted ${st.file} to ${st.problem}: ${v.text}`);
+    else await this.ack(requestId, false, `${st.file} was not submitted (see VS Code)`);
   }
 
   /** Source file bound to a problem, searching the stores we know about. */
@@ -395,7 +469,7 @@ export class Integrations implements Extras, vscode.Disposable {
     const b = p.meta.binding;
     if (!b) return { label: 'Submit', title: 'Import the samples or write the contest first, so cp2 knows which problem this is', enabled: false };
     const id = shortProblemId(refFromBinding(b));
-    if (!canSubmit(b.site)) return { label: `Submit · ${id}`, title: `Submitting to ${siteLabel(b.site)} isn't supported (Codeforces, AtCoder and DMOJ are)`, enabled: false };
+    if (!canSubmit(b.site)) return { label: `Submit · ${id}`, title: `Submitting to ${siteLabel(b.site)} isn't supported (Codeforces, AtCoder, DMOJ and CSES are)`, enabled: false };
     if (this.bridgeInstalled === false) return { label: `Submit · ${id}`, title: 'cp2-bridge is not installed', enabled: false };
     return { label: `Submit · ${id}`, title: this.state.connected ? `Submit to ${b.url}` : 'The browser extension is not connected', enabled: this.state.connected };
   }
@@ -499,7 +573,7 @@ export class Integrations implements Extras, vscode.Disposable {
   async writeContest(uri: vscode.Uri | undefined, here: boolean): Promise<void> {
     const contest = this.state.focus.contest;
     if (!contest) {
-      void vscode.window.showInformationMessage('cp2: open a contest page in the browser first (codeforces.com/contest/<id> or atcoder.jp/contests/<id>)');
+      void vscode.window.showInformationMessage('cp2: open a contest page in the browser first (codeforces.com/contest/<id>, atcoder.jp/contests/<id>, cses.fi/<id>/list, …)');
       return;
     }
     const roots = vscode.workspace.workspaceFolders ?? [];
@@ -688,6 +762,10 @@ export class Integrations implements Extras, vscode.Disposable {
     if (this.probeTimer) clearTimeout(this.probeTimer);
     for (const d of this.disposables) d.dispose();
   }
+}
+
+function clearedNote(n: number): string {
+  return n ? `; removed its ${n} other case${n === 1 ? '' : 's'} (Ctrl+Z in the sidebar brings them back)` : '';
 }
 
 function fmtDur(ms: number): string {

@@ -3,6 +3,7 @@
 // verdicts. In iframes (e.g. oj.uz's PDF viewer) it only reports interactions to its tab.
 
 import { analyzePage, PageInfo, submissionRows } from './scrape/page';
+import { yosupoRendered } from './scrape/yosupo';
 
 declare global {
   interface Window {
@@ -131,6 +132,24 @@ if (inFrame) {
     });
     obs.observe(document.body, { childList: true, subtree: true });
     setTimeout(() => obs.disconnect(), 30000);
+  }
+
+  // Library Checker is rendered by script and changes pages without reloading: report again once a problem has
+  // rendered (so its name is right) and after each in-app navigation.
+  if (location.hostname === 'judge.yosupo.jp') {
+    let seen = '';
+    let t: number | undefined;
+    const check = () => {
+      t = undefined;
+      const key = `${location.href}|${yosupoRendered(document)}|${document.title}`;
+      if (key === seen) return;
+      seen = key;
+      if (document.visibilityState === 'visible' && info().kind === 'problem') notify();
+    };
+    check();
+    new MutationObserver(() => {
+      if (!t) t = window.setTimeout(check, 300);
+    }).observe(document.documentElement, { childList: true, subtree: true });
   }
 
   // Live verdicts: the site updates the table itself; forward changes.

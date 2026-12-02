@@ -56,6 +56,7 @@ const targets = [
     entryPoints: {
       background: join(root, 'browser/src/background.ts'),
       content: join(root, 'browser/src/content.ts'),
+      popup: join(root, 'browser/src/popup.ts'),
     },
     outdir: join(root, 'browser/dist'),
     platform: 'browser',

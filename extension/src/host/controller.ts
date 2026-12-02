@@ -6,6 +6,7 @@ import * as vscode from 'vscode';
 import { compareFiles, isBlank } from '../core/compare';
 import { Built, Compiler } from '../core/compiler';
 import { Cp2Config } from '../core/config';
+import { CrashTrace, findGdb, locateWithGdb, mergeTraces, parseNativeCrash, parsePythonCrash, reportFrame, summarize } from '../core/crash';
 import { atomicWrite, exists, readText, sha1, statOrNull } from '../core/fsutil';
 import { ManualSession, runChecker, runInteractive } from '../core/interactive';
 import { isCompileWithCandidate, isSourceFile, langOf } from '../core/lang';
@@ -16,6 +17,7 @@ import { DirIndex, DirListing } from './dirIndex';
 import { diffListState, HistoryEntry } from './history';
 import { CaseResult, Session } from './session';
 import { legacySaveLocation, readConfig } from './settings';
+import type { CrashViewer } from './crashView';
 import type { StressHost } from './stressHost';
 
 export type BuildKind = 'debug' | 'judge' | 'stressWA' | 'stressRE' | 'helper';
@@ -58,6 +60,10 @@ export class Controller implements vscode.Disposable {
   poster: Poster | null = null;
   stress!: StressHost;
   extras: Extras | null = null;
+  crashView: CrashViewer | null = null;
+  /** gdb reruns in flight, per result, and per session (a new run cancels them). */
+  private locating = new WeakMap<CaseResult, Promise<void>>();
+  private locateAborts = new Map<Session, AbortController>();
 
   constructor(readonly context: vscode.ExtensionContext) {
     this.output = vscode.window.createOutputChannel('cp2');
@@ -346,6 +352,13 @@ export class Controller implements vscode.Disposable {
     for (const id of gone) s.results.delete(storedKey(id));
   }
 
+  /** Forgets results of stored cases that no longer exist (after a clear). */
+  dropStaleResults(file: string): void {
+    const s = this.sessions.get(this.currentPath(file));
+    if (!s) return;
+    for (const k of [...s.results.keys()]) if (isStoredKey(k) && !s.problem.findCase(keyId(k))) s.results.delete(k);
+  }
+
   notice(text: string, action?: 'undo' | 'redo', id?: number): void {
     this.poster?.post({ type: 'notice', text, action, id });
   }
@@ -540,6 +553,14 @@ export class Controller implements vscode.Disposable {
       vm.diffReceived = { line: r.diff.receivedLine, col: r.diff.receivedCol, len: r.diff.receivedLen };
     }
     if (r.transcript) vm.transcript = r.transcript.slice(0, 3000);
+    if (r.solo) vm.solo = true;
+    if (r.verdict === 'RE') {
+      const t = this.crashOf(s, r);
+      const sm = t ? summarize(t, s.file) : null;
+      if (sm) vm.crash = { state: 'found', file: sm.file !== s.file ? path.basename(sm.file) : undefined, line: sm.line, func: sm.func, callers: sm.callers || undefined, callee: sm.callee, kind: t!.kind };
+      else if (r.crashLocate === 'running') vm.crash = { state: 'locating' };
+      else if (r.crashLocate === 'done' || this.gdbWorthy(s, r)) vm.crash = { state: 'unknown', reason: r.crashError };
+    }
     return vm;
   }
 
@@ -574,7 +595,7 @@ export class Controller implements vscode.Disposable {
     await this.settled();
     if (!this.active) return;
     const s = await this.getSession(this.active);
-    await this.runKeys(s, [key]);
+    await this.runKeys(s, [key], true);
   }
 
   stop(): void {
@@ -583,8 +604,11 @@ export class Controller implements vscode.Disposable {
     s?.abort?.abort();
   }
 
-  private async runKeys(s: Session, keys: string[]): Promise<void> {
+  /** `solo`: the run of a single case from its ▶ (the sidebar then folds it by the verdict whatever it was before). */
+  private async runKeys(s: Session, keys: string[], solo = false): Promise<void> {
     s.abort?.abort();
+    this.locateAborts.get(s)?.abort();
+    this.crashView?.end();
     const abort = new AbortController();
     s.abort = abort;
     s.running = true;
@@ -661,6 +685,8 @@ export class Controller implements vscode.Disposable {
         if (abort.signal.aborted && r.verdict !== 'STOPPED') r.verdict = 'STOPPED';
         if (!['AC', 'RAN', 'NOCHECK', 'STOPPED'].includes(r.verdict)) failed = true;
         anyRun = true;
+        if (solo) r.solo = true;
+        if (r.run) r.run.sourceMtime = sourceMtime;
         this.setResult(s, k, r);
       }
     };
@@ -673,6 +699,99 @@ export class Controller implements vscode.Disposable {
     }
     s.lastRun = { at: Date.now(), sourceMtime, failed, anyRun };
     this.requestRender(0);
+    if (!abort.signal.aborted) void this.autoLocate(s, keys);
+  }
+
+  // ---------------- where runtime errors happened ----------------
+
+  /** Where a runtime error happened, read from its output (once; a gdb rerun may fill it in later). */
+  crashOf(s: Session, r: CaseResult): CrashTrace | null {
+    if (r.verdict !== 'RE') return null;
+    if (r.crash === undefined) {
+      const dir = path.dirname(s.file);
+      const err = r.stderr ?? '';
+      r.crash = langOf(s.file) === 'python' ? parsePythonCrash(err, dir) : parseNativeCrash(err, dir);
+    }
+    return r.crash;
+  }
+
+  private located(s: Session, r: CaseResult): boolean {
+    const t = this.crashOf(s, r);
+    return !!t && reportFrame(t, s.file) >= 0;
+  }
+
+  /** A C / C++ crash (signal, sanitizer, assert, uncaught exception) that gdb hasn't looked at yet. */
+  private gdbWorthy(s: Session, r: CaseResult): boolean {
+    if (!r.run || r.run.lang === 'python' || r.verdict !== 'RE' || r.crashLocate) return false;
+    return /^SIG|Sanitizer|runtime error|Assertion|terminate called/m.test(`${r.detail ?? ''}\n${r.stderr ?? ''}`);
+  }
+
+  /** After a run: crashes whose output doesn't say where get a rerun under gdb (a few, one at a time). */
+  private async autoLocate(s: Session, keys: string[]): Promise<void> {
+    if (!(await findGdb())) return;
+    let n = 0;
+    for (const k of keys) {
+      const r = s.results.get(k);
+      if (!r || this.located(s, r) || !this.gdbWorthy(s, r)) continue;
+      if (++n > 3) break;
+      await this.locate(s, k, r);
+      if (this.locateAborts.get(s)?.signal.aborted) break;
+    }
+  }
+
+  private locate(s: Session, key: string, r: CaseResult): Promise<void> {
+    let p = this.locating.get(r);
+    if (p) return p;
+    const run = r.run!;
+    let ac = this.locateAborts.get(s);
+    if (!ac || ac.signal.aborted) {
+      ac = new AbortController();
+      this.locateAborts.set(s, ac);
+    }
+    const signal = ac.signal;
+    r.crashLocate = 'running';
+    if (s.file === this.active) this.requestRender();
+    p = (async () => {
+      const res = await locateWithGdb({ cmd: run.cmd, cwd: run.cwd, input: run.input, limits: this.limits(), timeoutMs: Math.min(run.timeLimitMs * 3 + 5000, 30000) }, signal);
+      r.crashLocate = 'done';
+      if (res.trace && reportFrame(res.trace, s.file) >= 0) r.crash = mergeTraces(this.crashOf(s, r), res.trace);
+      else if (res.trace) r.crashError = res.trace.frames.some((f) => f.line && f.file) ? 'it stopped outside your code' : 'gdb found no line numbers (compile with -g; the judge flags leave it out)';
+      else r.crashError = signal.aborted ? 'stopped' : res.error;
+      if (res.error && !res.trace) this.log(`gdb on ${path.basename(s.file)} ${key}: ${res.error}`);
+      if (s.results.get(key) === r && s.file === this.active) this.requestRender();
+    })();
+    this.locating.set(r, p);
+    return p;
+  }
+
+  private caseName(s: Session, key: string): string {
+    return isStoredKey(key) ? caseLabel(s.problem.meta, keyId(key)) : keyId(key);
+  }
+
+  /** The sidebar's crash line was clicked: step through the stack (gdb first, for values, when it hasn't run yet). */
+  async showCrash(key: string): Promise<void> {
+    const file = this.active;
+    if (!file) return;
+    const s = await this.getSession(file);
+    const r = this.resultFor(s, key);
+    if (!r || r.verdict !== 'RE') return;
+    const name = this.caseName(s, key);
+    let t = this.crashOf(s, r);
+    if (r.run && r.run.lang !== 'python' && t?.via !== 'gdb' && (r.crashLocate !== 'done') && (await findGdb())) {
+      await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: `cp2: rerunning ${name} under gdb` }, () => this.locate(s, key, r));
+      t = this.crashOf(s, r);
+    }
+    if (!t || reportFrame(t, s.file) < 0) {
+      const why = r.crashError ?? (langOf(s.file) === 'python' ? 'stderr has no traceback' : (await findGdb()) ? 'its output has no stack trace' : "its output has no stack trace, and gdb isn't installed to find one");
+      void vscode.window.showWarningMessage(`cp2: couldn't work out where ${name} crashed: ${why}.`);
+      return;
+    }
+    if (!this.crashView) return;
+    const doc = vscode.workspace.textDocuments.find((d) => d.uri.fsPath === s.file);
+    const mtime = (await statOrNull(s.file))?.mtimeMs ?? 0;
+    const stale = !!doc?.isDirty || (!!r.run && mtime > r.run.sourceMtime + 1);
+    if (stale) vscode.window.setStatusBarMessage(`cp2: ${path.basename(s.file)} changed after this run, so the lines may have moved`, 6000);
+    await this.crashView.show({ trace: t, mainFile: s.file, caseLabel: name, stale });
   }
 
   runDir(s: Session): string {
@@ -700,6 +819,7 @@ export class Controller implements vscode.Disposable {
     const v = classifyRun(r);
     const base = { timeMs: r.timeMs, outFile, stderr: r.stderr, at: Date.now() };
     if (v === 'STOPPED') return { ...base, verdict: 'STOPPED' };
+    if (v === 'RE') return { ...base, verdict: 'RE', detail: describeExit(r), run: { cmd: built.cmd, cwd: dir, input: files.input, lang: built.lang, timeLimitMs: tl, sourceMtime: 0 } };
     if (v !== 'OK') return { ...base, verdict: v === 'ERR' ? 'ERR' : v, detail: describeExit(r) };
     return { ...base, ...(await this.judgeOutput(s, files, outFile, checker, r.stderr)) };
   }
@@ -774,10 +894,13 @@ export class Controller implements vscode.Disposable {
       case 'genCase':
         if (file) await this.stress.genCase(file);
         return;
+      case 'crash':
+        return this.showCrash(m.key);
     }
     if (!file) return;
     switch (m.type) {
       case 'addCase':
+      case 'clearCases':
       case 'deleteCase':
       case 'hideCase':
       case 'showFiles':
@@ -870,6 +993,14 @@ export class Controller implements vscode.Disposable {
         this.requestRender(0);
         this.reveal(storedKey(c.id), { focus: true });
         return;
+      }
+      case 'clearCases': {
+        const n = p.meta.cases.filter((c) => c.origin !== 'imported').length;
+        if (!n) return this.notice('No cases of your own to clear (samples and text files stay)');
+        const { entry } = await this.recordList(target, `clearing ${n} case${n === 1 ? '' : 's'}`, (p) => p.clearManual());
+        this.dropStaleResults(target);
+        this.notice(`Cleared ${n} case${n === 1 ? '' : 's'}`, 'undo', entry?.id);
+        return this.requestRender(0);
       }
       case 'deleteCase':
       case 'hideCase': {

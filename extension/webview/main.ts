@@ -1,7 +1,7 @@
 // cp2 sidebar UI (vanilla TS + CodeMirror). The extension owns all state; this file renders it
 // and sends user actions back.
 
-import type { CaseVM, FromWebview, GenSectionVM, ProblemSettingsVM, ResultVM, SectionMode, SlotVM, StressSectionVM, TextVM, ToWebview, TranscriptLine, Verdict, ViewState } from '../../shared/viewModel';
+import type { CaseVM, CrashVM, FromWebview, GenSectionVM, ProblemSettingsVM, ResultVM, SectionMode, SlotVM, StressSectionVM, TextVM, ToWebview, TranscriptLine, Verdict, ViewState } from '../../shared/viewModel';
 import { Mark, TextBox } from './editor';
 
 declare function acquireVsCodeApi(): { postMessage(m: unknown): void; getState(): any; setState(s: any): void };
@@ -65,13 +65,15 @@ function debounce(fn: () => void, ms: number) {
 
 // ---------------- persistent UI bits ----------------
 
-const saved: { collapsed?: string[]; wrap?: Record<string, boolean> } = vscode.getState() ?? {};
+const saved: { collapsed?: string[]; wrap?: Record<string, boolean>; outcomes?: [string, 'pass' | 'fail'][] } = vscode.getState() ?? {};
 /** `${file}|${case key}` of collapsed cases (keys like f:in repeat across files). */
 const collapsed = new Set<string>(saved.collapsed ?? []);
+/** Whether each case passed or failed last time, so a run that doesn't change that leaves its fold alone. */
+const outcomes = new Map<string, 'pass' | 'fail'>(saved.outcomes ?? []);
 // Line wrap per kind of box (input, expected, received, stderr, ...): on by default except input.
 const wrapPrefs: Record<string, boolean> = saved.wrap ?? {};
 const wrapOn = (kind: string) => wrapPrefs[kind] ?? kind !== 'in';
-const persist = () => vscode.setState({ collapsed: [...collapsed].slice(-500), wrap: wrapPrefs });
+const persist = () => vscode.setState({ collapsed: [...collapsed].slice(-500), wrap: wrapPrefs, outcomes: [...outcomes].slice(-500) });
 const liveFields = new Set<{ kind: string; applyWrap(): void }>();
 
 // ---------------- text cache (texts are only sent when they change) ----------------
@@ -304,6 +306,8 @@ class Card {
   private stderr: Field | null = null;
   private debug: Field | null = null;
   private detail: HTMLElement;
+  private crash: HTMLElement;
+  private crashSig = '';
   private transcript: HTMLElement;
   private interleave: Field | null = null;
   vm!: CaseVM;
@@ -343,8 +347,16 @@ class Card {
       onTab: (shift) => shift && (this.input.focusEnd(), true),
     });
     this.detail = h('div', { class: 'detail' });
+    this.crash = h('div', { class: 'crash', hidden: true, role: 'button', tabindex: 0 });
+    this.crash.addEventListener('click', () => send({ type: 'crash', key }));
+    this.crash.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        send({ type: 'crash', key });
+      }
+    });
     this.transcript = h('div', { class: 'transcript' });
-    this.body = h('div', { class: 'case-body' }, this.input.el, this.expected.el, this.detail, this.transcript);
+    this.body = h('div', { class: 'case-body' }, this.input.el, this.expected.el, this.detail, this.crash, this.transcript);
     this.el = h('div', { class: 'case', 'data-key': key }, this.head, this.body);
     grip.addEventListener('pointerdown', () => (this.el.draggable = true));
     this.el.addEventListener('dragend', () => (this.el.draggable = false));
@@ -381,15 +393,26 @@ class Card {
     this.el.classList.toggle('collapsed', collapsed.has(this.ck));
   }
 
-  /** Like CPH: a finished run folds up passing cases and opens failing ones. */
+  /**
+   * Like CPH, a finished run folds up passing cases and opens failing ones, but only when the case went from passing
+   * to failing or back (or was run on its own): a fold the user changed stays while the outcome stays the same.
+   */
   private autoCollapse(r: ResultVM | undefined, sameFile: boolean): void {
     const fresh = sameFile && !!r && !r.live && r.at !== this.lastAt;
     this.lastAt = r?.at;
-    if (!fresh) return;
-    const o = OUTCOME[r!.verdict];
+    if (!r || r.live) return;
+    const v = OUTCOME[r.verdict];
+    const o = v === 'pass' ? 'pass' : v === 'fail' || v === 'warn' || r.verdict === 'RAN' ? 'fail' : null;
+    if (!o) return; // queued, running, stopped
+    const prev = outcomes.get(this.ck);
+    if (prev !== o) {
+      outcomes.set(this.ck, o);
+      persist();
+    }
+    if (!fresh || (prev === o && !r.solo)) return;
     // Not while typing in this case (Ctrl+Enter runs it).
     if (o === 'pass' && !this.el.contains(document.activeElement)) this.setCollapsed(true);
-    else if (o === 'fail' || o === 'warn' || r!.verdict === 'RAN') this.setCollapsed(false);
+    else if (o === 'fail') this.setCollapsed(false);
   }
 
   /** Someone typed into a read-only text-file case: point at Keep. */
@@ -518,6 +541,38 @@ class Card {
     this.detail.textContent = r?.detail ?? '';
     this.detail.hidden = !r?.detail;
     this.detail.className = `detail ${r ? `v-${VERDICTS[r.verdict][1]}` : ''}`;
+    this.renderCrash(r?.crash);
+  }
+
+  /** "line 5 in get(int) ← dfs:8 ← main:18": click to step through the stack in the editor. */
+  private renderCrash(c: CrashVM | undefined): void {
+    const sig = JSON.stringify(c ?? null);
+    if (sig === this.crashSig) return;
+    this.crashSig = sig;
+    this.crash.hidden = !c;
+    if (!c) return this.crash.replaceChildren();
+    if (c.state === 'locating') {
+      this.crash.className = 'crash locating';
+      this.crash.title = 'Rerunning this case under gdb to find where it crashed';
+      this.crash.replaceChildren(icon('loading codicon-modifier-spin'), h('span', {}, 'finding where it crashed…'));
+      return;
+    }
+    if (c.state === 'unknown') {
+      this.crash.className = 'crash unknown';
+      this.crash.title = c.reason ? `Couldn't tell where: ${c.reason}. Click to try again.` : 'Click to find where it crashed (reruns it under gdb)';
+      this.crash.replaceChildren(icon('debug-alt-small'), h('span', {}, c.reason ? `where? ${c.reason}` : 'where did it crash?'));
+      return;
+    }
+    this.crash.className = 'crash found';
+    this.crash.title = `${c.kind ? `${c.kind} — ` : ''}click to step through the stack trace in the editor (Step Into / Step Out move between calls; click or type in the editor to leave)`;
+    this.crash.replaceChildren(
+      icon('debug-alt-small'),
+      h('span', { class: 'crash-where' }, `${c.file ? `${c.file}:` : 'line '}${c.line}`),
+      h('span', { class: 'crash-in' }, ' in '),
+      h('span', { class: 'crash-fn' }, c.func ?? '??'),
+      c.callee ? h('span', { class: 'crash-callee' }, ` → ${c.callee}`) : '',
+      c.callers ? h('span', { class: 'crash-callers' }, ` ${c.callers}`) : '',
+    );
   }
 
   focusInput(): void {
@@ -629,7 +684,8 @@ let headerSig = '';
 function renderHeader(s: ViewState): void {
   // Runs re-render often; rebuilding the header each time would eat clicks on Stop.
   const g = s.stress.gen;
-  const sig = JSON.stringify([s.file, s.problem && { ...s.problem, dirFiles: 0, compileCandidates: 0 }, s.running, s.importBtn, s.submitBtn, s.ui.settingsOpen, g.canRun, g.running, g.genName, g.targetName, g.reason]);
+  const own = s.cases.filter((c) => c.origin === 'manual').length;
+  const sig = JSON.stringify([s.file, s.problem && { ...s.problem, dirFiles: 0, compileCandidates: 0 }, s.running, s.importBtn, s.submitBtn, s.ui.settingsOpen, g.canRun, g.running, g.genName, g.targetName, g.reason, own]);
   if (sig === headerSig) return updateFilesButton(s);
   headerSig = sig;
   if (!s.file || !s.problem) {
@@ -652,6 +708,10 @@ function renderHeader(s: ViewState): void {
     btn('Gen case', g.running ? 'loading codicon-modifier-spin' : 'sparkle', () => send({ type: 'genCase' }), {
       title: g.canRun ? `Add a test case to ${g.targetName} generated by ${g.genName} (a random seed is passed as argv[1])` : g.genName ? `Can't generate: ${g.reason ?? ''}` : 'Link a generator under "Generate test case" at the bottom (Set up makes gen.cpp)',
       disabled: !g.canRun || g.running,
+    }),
+    btn('Clear', 'clear-all', () => send({ type: 'clearCases' }), {
+      title: own ? `Remove the ${own} case${own === 1 ? '' : 's'} you added (typed, generated, kept). Imported samples and text files stay. Ctrl+Z brings them back.` : 'No cases of your own to clear (imported samples and text files always stay)',
+      disabled: !own,
     }),
     filesButton(),
   );
@@ -1283,6 +1343,57 @@ function applyReveal(): void {
   setTimeout(() => c.el.classList.remove('flash'), 900);
   if (m.focus) c.focusInput();
 }
+
+// ---------------- scroll latching ----------------
+// Scrolling down the case list moves a big case's box under the pointer, and the wheel would then scroll inside that
+// box instead. So a scroll keeps going to the element that scrolled last, until the wheel rests for a moment or the
+// pointer really moves.
+
+const LATCH_MS = 450;
+const LATCH_MOVE_PX = 24;
+let latch: { el: HTMLElement; at: number; x: number; y: number } | null = null;
+
+function scrollsY(el: HTMLElement): boolean {
+  if (el.scrollHeight <= el.clientHeight + 1) return false;
+  const o = getComputedStyle(el).overflowY;
+  return o === 'auto' || o === 'scroll' || o === 'overlay';
+}
+
+function canScroll(el: HTMLElement, dy: number): boolean {
+  return dy > 0 ? el.scrollTop + el.clientHeight < el.scrollHeight - 1 : el.scrollTop > 0;
+}
+
+/** The element a wheel over `t` scrolls natively: the innermost one that can still move that way. */
+function wheelTarget(t: Element | null, dy: number): HTMLElement | null {
+  for (let el = t instanceof HTMLElement ? t : t?.parentElement ?? null; el; el = el.parentElement) {
+    if (scrollsY(el) && canScroll(el, dy)) return el;
+  }
+  return null;
+}
+
+window.addEventListener(
+  'wheel',
+  (e) => {
+    if (e.ctrlKey || Math.abs(e.deltaX) > Math.abs(e.deltaY) || !e.deltaY) return;
+    const now = Date.now();
+    const live = latch && latch.el.isConnected && now - latch.at < LATCH_MS && Math.hypot(e.clientX - latch.x, e.clientY - latch.y) < LATCH_MOVE_PX ? latch : null;
+    const natural = wheelTarget(e.target as Element, e.deltaY);
+    if (live && natural !== live.el && scrollsY(live.el)) {
+      // Pixels, whatever unit the wheel reports in.
+      const dy = e.deltaMode === 1 ? e.deltaY * 18 : e.deltaMode === 2 ? e.deltaY * live.el.clientHeight : e.deltaY;
+      e.preventDefault();
+      live.el.scrollTop += dy;
+      live.at = now;
+      return;
+    }
+    if (live && natural === live.el) {
+      live.at = now;
+      return;
+    }
+    latch = natural ? { el: natural, at: now, x: e.clientX, y: e.clientY } : null;
+  },
+  { capture: true, passive: false },
+);
 
 window.addEventListener('blur', () => {
   setFilesMenu(false);

@@ -4,17 +4,19 @@
 //   with, and tells VS Code (through cp2-bridge on 127.0.0.1)
 // - answers scrape / task-list / submit requests from VS Code
 // - follows verdicts after a submit
-// - toolbar icon: send the current problem straight into the active file in VS Code
+// - toolbar popup (popup.ts): import into VS Code's active file, write the contest, submit, set the current problem
 
-import { contestKey, mySubmissionsUrl, parseContestUrl, parseProblemUrl, pdfName, pdfUrlOf, ProblemRef, problemKey, Site, submitPageUrl, webRef } from '../../shared/problemId';
-import { BridgeToBrowser, BrowserToBridge, ContestInfo, ContestTask, DEFAULT_BRIDGE_PORT, FocusState, ProblemData, PROTOCOL_VERSION, SampleTest, SubmitArgs, SubmitResult, VerdictUpdate } from '../../shared/protocol';
+import { contestKey, ContestRef, mySubmissionsUrl, parseContestUrl, parseProblemUrl, pdfName, pdfUrlOf, ProblemRef, problemKey, shortProblemId, Site, siteLabel, submitPageUrl, webRef } from '../../shared/problemId';
+import { BridgeToBrowser, BrowserAction, BrowserToBridge, ContestInfo, ContestTask, DEFAULT_BRIDGE_PORT, FocusState, ProblemData, PROTOCOL_VERSION, SampleTest, SubmitArgs, SubmitResult, VerdictUpdate, VscodeStatus } from '../../shared/protocol';
 import { tasksFromStandingsJson } from './scrape/atcoder';
+import { fetchYosupoProblem } from './scrape/yosupo';
 import type { PdfIndex } from '../../shared/pdfSelect';
 import type { PageInfo } from './scrape/page';
 import type { VerdictRow } from './scrape/verdicts';
+import type { PopupAction, PopupInfo, PopupProblem, PopupReply, PopupRequest, PopupStatusReply, PopupTab } from './popupTypes';
 
 const PORT = DEFAULT_BRIDGE_PORT;
-const SITE_TABS = ['*://codeforces.com/*', '*://*.codeforces.com/*', '*://atcoder.jp/*', '*://dmoj.ca/*', '*://qoj.ac/*', '*://oj.uz/*', '*://orac2.info/*'];
+const SITE_TABS = ['*://codeforces.com/*', '*://*.codeforces.com/*', '*://atcoder.jp/*', '*://dmoj.ca/*', '*://qoj.ac/*', '*://oj.uz/*', '*://orac2.info/*', '*://cses.fi/*', '*://judge.yosupo.jp/*'];
 
 interface Tracking {
   ref: ProblemRef;
@@ -46,6 +48,41 @@ async function save(s: Saved): Promise<void> {
 let ws: WebSocket | null = null;
 let backoff = 1000;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
+/** Protocol version of the bridge we're connected to (v1 bridges don't say; they only relay `icon`). */
+let bridgeVersion = 0;
+
+/**
+ * Which browser this is, for cp2-bridge's status (Chrome and Brave can both be connected). Brave's user agent string
+ * is Chrome's, so ask Brave itself, then the client-hint brands.
+ */
+const browserName: Promise<string> = (async () => {
+  const nav = navigator as any;
+  try {
+    if (nav.brave && (await nav.brave.isBrave())) return 'Brave';
+  } catch {
+    /* not Brave */
+  }
+  const brands = ((nav.userAgentData?.brands ?? []) as { brand: string }[]).map((b) => b.brand).join(' ');
+  if (/Brave/i.test(brands)) return 'Brave';
+  if (/Edge/i.test(brands) || /\bEdg\//.test(navigator.userAgent)) return 'Edge';
+  if (/Opera/i.test(brands) || /\bOPR\//.test(navigator.userAgent)) return 'Opera';
+  if (/Vivaldi/i.test(navigator.userAgent)) return 'Vivaldi';
+  if (/Google Chrome/i.test(brands)) return 'Chrome';
+  return 'Chromium';
+})();
+
+/** Random id of this browser profile's copy of the extension, so the bridge tells reconnects from a second browser. */
+const instanceId: Promise<string> = (async () => {
+  try {
+    const got = (await chrome.storage.local.get('cp2instance')).cp2instance as string | undefined;
+    if (got) return got;
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
+    await chrome.storage.local.set({ cp2instance: id });
+    return id;
+  } catch {
+    return '';
+  }
+})();
 
 function connected(): boolean {
   return !!ws && ws.readyState === WebSocket.OPEN;
@@ -63,11 +100,14 @@ function connect(): void {
     return;
   }
   ws = sock;
-  sock.onopen = () => {
+  bridgeVersion = 0;
+  sock.onopen = async () => {
     backoff = 1000;
-    send({ type: 'hello', role: 'browser', version: PROTOCOL_VERSION, agent: navigator.userAgent });
+    const [browser, instance] = await Promise.all([browserName, instanceId]);
+    if (ws !== sock || sock.readyState !== WebSocket.OPEN) return;
+    send({ type: 'hello', role: 'browser', version: PROTOCOL_VERSION, agent: navigator.userAgent, browser, instance: instance || undefined });
     void sendFocus(true).then(flushQueue);
-    void chrome.action.setTitle({ title: 'cp2: send this problem to VS Code (connected)' });
+    void chrome.action.setTitle({ title: 'cp2 (connected to VS Code)' });
   };
   sock.onmessage = (e) => {
     try {
@@ -79,6 +119,8 @@ function connect(): void {
   sock.onclose = () => {
     if (ws === sock) ws = null;
     void chrome.action.setTitle({ title: 'cp2: VS Code is not connected (is cp2-bridge installed?)' });
+    // Popup actions waiting for VS Code won't get an answer on this socket.
+    for (const id of [...acks.keys()]) onAck(id, false, 'the connection to VS Code closed');
     scheduleRetry();
   };
   sock.onerror = () => undefined;
@@ -102,7 +144,7 @@ function send(m: BrowserToBridge): void {
     ws!.send(JSON.stringify(m));
     return;
   }
-  if (m.type === 'visit' || m.type === 'verdict' || m.type === 'icon') {
+  if (m.type === 'visit' || m.type === 'verdict') {
     queue.push(m);
     if (queue.length > 30) queue.shift();
   }
@@ -114,24 +156,36 @@ function flushQueue(): void {
 }
 
 let focusSig = '';
+let focusSentAt = 0;
 async function sendFocus(force = false): Promise<void> {
   const s = await load();
   const focus: FocusState = { problem: s.lastProblem?.data ?? null, contest: s.lastContest?.info ?? null };
   const sig = JSON.stringify([focus.problem ? `${problemKey(focus.problem.ref)}|${focus.problem.tests.length}|${focus.problem.name}` : '', focus.contest ? `${contestKey(focus.contest.ref)}|${focus.contest.tasks?.length ?? 0}|${focus.contest.name}` : '']);
-  if (!force && sig === focusSig) return;
+  // When the user last used a judge page here: with two browsers connected, the bridge follows the one used last.
+  const at = Math.max(s.lastProblem?.at ?? 0, s.lastContest?.at ?? 0) || undefined;
+  if (!force && sig === focusSig) {
+    // Same pages, used again: if another browser was used in between, this one becomes the current one again.
+    if (at && at - focusSentAt > 2000 && connected()) {
+      focusSentAt = at;
+      send({ type: 'focus', focus, at });
+    }
+    return;
+  }
   if (!connected()) {
     // Sent (with whatever is newest by then) as soon as the connection opens.
     connect();
     return;
   }
   focusSig = sig;
-  send({ type: 'focus', focus });
+  focusSentAt = at ?? 0;
+  send({ type: 'focus', focus, at });
 }
 
 // ---------------- tracking the most recent pages ----------------
 
 async function onInteract(tabId: number, info: PageInfo): Promise<void> {
   if (info.kind === 'other' || info.kind === 'submissions') return;
+  if (info.problem?.ref.site === 'yosupo') info.problem = await yosupoProblem(info.problem);
   const s = await load();
   if (info.problem) {
     s.lastProblem = { tabId, data: info.problem, at: Date.now() };
@@ -184,6 +238,10 @@ async function trackTab(tabId: number): Promise<void> {
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg?.target === 'offscreen') return false;
+  if (msg?.type === 'popup') {
+    onPopup(msg as PopupRequest).then(reply, (e) => reply({ ok: false, message: String((e as Error)?.message ?? e) }));
+    return true;
+  }
   const tabId = sender.tab?.id;
   if (msg?.type === 'interact' && tabId !== undefined) void onInteract(tabId, msg.info as PageInfo);
   else if (msg?.type === 'interactFrame' && tabId !== undefined) void trackTab(tabId);
@@ -219,7 +277,11 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 async function onBridgeMessage(m: BridgeToBrowser): Promise<void> {
   if (m.type === 'ping') return send({ type: 'pong' });
-  if (m.type === 'ack') return onAck(m.requestId, m.ok, m.message);
+  if (m.type === 'ack') return onAck(m.requestId, m.ok, m.message, m.result);
+  if (m.type === 'welcome') {
+    bridgeVersion = m.version;
+    return;
+  }
   if (m.type !== 'request') return;
   try {
     let result: unknown;
@@ -350,17 +412,40 @@ async function withPdf(d: ProblemData | null, tabId?: number): Promise<ProblemDa
   return d;
 }
 
+/** Library Checker problems as the API has them (cached: they only change with new data versions). */
+const yosupoCache = new Map<string, { data: ProblemData; at: number }>();
+async function yosupoProblem(d: ProblemData): Promise<ProblemData> {
+  const key = d.ref.taskId;
+  const hit = yosupoCache.get(key);
+  if (hit && Date.now() - hit.at < 30 * 60 * 1000) return { ...hit.data, ref: d.ref, scrapedAt: Date.now() };
+  try {
+    const data = await fetchYosupoProblem(d.ref, fetchText);
+    yosupoCache.set(key, { data, at: Date.now() });
+    return data;
+  } catch (e) {
+    // What the rendered page showed, if anything.
+    return d.tests.length ? d : { ...d, note: `couldn't read the problem from Library Checker's API (${String((e as Error)?.message ?? e)})` };
+  }
+}
+
+/** The last step of every scrape: samples from PDF statements, Library Checker's API. */
+async function complete(d: ProblemData | null, tabId?: number): Promise<ProblemData | null> {
+  if (d?.ref.site === 'yosupo') return yosupoProblem(d);
+  return withPdf(d, tabId);
+}
+
 async function scrape(ref?: ProblemRef): Promise<ProblemData | null> {
   if (!ref) {
     const s = await load();
     const lp = s.lastProblem;
     if (!lp) return null;
-    return withPdf((await scrapeTab(lp.tabId, lp.data.ref)) ?? lp.data, lp.tabId);
+    return complete((await scrapeTab(lp.tabId, lp.data.ref)) ?? lp.data, lp.tabId);
   }
+  if (ref.site === 'yosupo') return yosupoProblem({ ref, name: ref.taskId, tests: [], scrapedAt: Date.now() });
   const tab = await findProblemTab(ref);
   if (tab?.id !== undefined) {
     const d = await scrapeTab(tab.id, ref);
-    if (d) return withPdf(d, tab.id);
+    if (d) return complete(d, tab.id);
   }
   const pdf = ref.site === 'web' ? pdfProblem(ref.url) : null;
   if (pdf) return withPdf(pdf);
@@ -374,6 +459,7 @@ const CONTEST_PAGE: Partial<Record<Site, (id: string) => string>> = {
   codeforces: (id) => `https://codeforces.com/contest/${id}`,
   dmoj: (id) => `https://dmoj.ca/contest/${id}`,
   qoj: (id) => `https://qoj.ac/contest/${id}`,
+  cses: (id) => `https://cses.fi/${id}/list/`,
 };
 
 async function tasks(site: Site, contestId: string): Promise<ContestTask[] | null> {
@@ -498,6 +584,59 @@ async function fillAndSubmit(site: string, code: string, fileName: string, patte
     btn.click();
     return { ok: true };
   }
+  if (site === 'cses') {
+    // /<course>/submit/<task>/: a file upload plus a language select and, for some languages, an "option" select
+    // (C++ -> C++11 / C++17 / C++20, Python3 -> CPython3 / PyPy3) that the page fills in when the language changes.
+    const file = document.querySelector('input[type="file"][name="file"]') as HTMLInputElement | null;
+    const form = file?.closest('form');
+    const lang = (form?.querySelector('select[name="lang"]') ?? document.getElementById('lang')) as HTMLSelectElement | null;
+    if (!file || !form || !lang) return { noform: true };
+    if (!clickOnly) {
+      const optionSelect = () => Array.from(form.querySelectorAll('select[name="option"]')).find((x) => !(x as HTMLSelectElement).disabled && (x as HTMLElement).offsetParent !== null) as HTMLSelectElement | undefined;
+      const combos: { lang: string; option?: string; text: string }[] = [];
+      const before = lang.value;
+      for (const o of Array.from(lang.options)) {
+        if (!o.value) continue;
+        lang.value = o.value;
+        fire(lang, 'change');
+        const os = optionSelect();
+        const opts = os ? Array.from(os.options).filter((x) => x.value) : [];
+        if (opts.length) for (const x of opts) combos.push({ lang: o.value, option: x.value, text: `${(o.textContent ?? '').trim()} ${(x.textContent ?? '').trim()}` });
+        else combos.push({ lang: o.value, text: (o.textContent ?? '').trim() });
+      }
+      let chosen: (typeof combos)[number] | undefined;
+      for (const p of patterns) {
+        let re: RegExp;
+        try {
+          re = new RegExp(p, 'i');
+        } catch {
+          continue;
+        }
+        chosen = combos.find((c) => re.test(c.text));
+        if (chosen) break;
+      }
+      if (!chosen) {
+        lang.value = before;
+        fire(lang, 'change');
+        return { message: `no language matching ${patterns.join(' | ')} (available: ${combos.slice(0, 10).map((c) => c.text).join('; ')}…)` };
+      }
+      lang.value = chosen.lang;
+      fire(lang, 'change');
+      const os = optionSelect();
+      if (os && chosen.option !== undefined) {
+        os.value = chosen.option;
+        fire(os, 'change');
+      }
+      const dt = new DataTransfer();
+      dt.items.add(new File([code], fileName, { type: 'text/plain' }));
+      file.files = dt.files;
+      fire(file, 'change');
+    }
+    const btn = form.querySelector('input[type="submit"], button[type="submit"]') as HTMLElement | null;
+    if (!btn) return { message: 'submit button not found' };
+    btn.click();
+    return { ok: true };
+  }
   if (site === 'dmoj') {
     const form = document.getElementById('problem_submit');
     const lang = document.getElementById('id_language') as HTMLSelectElement | null;
@@ -569,7 +708,7 @@ async function fillAndSubmit(site: string, code: string, fileName: string, patte
 
 /** Error text shown by the site when a submit was refused. */
 function readSubmitError(): string {
-  const sel = ['.error.for__source', 'span.error', '.alert-danger', '.alert-warning', '#flash-message'];
+  const sel = ['.error.for__source', 'span.error', '.alert-danger', '.alert-warning', '#flash-message', '.content .error', 'p.error'];
   for (const s of sel) {
     const el = Array.from(document.querySelectorAll(s)).find((e) => (e.textContent ?? '').trim());
     if (el) return (el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
@@ -581,6 +720,25 @@ async function runInPage<A extends unknown[], R>(tabId: number, func: (...a: A) 
   const [res] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: func as any, args: args as any });
   return (res?.result as R) ?? null;
 }
+
+/** Language choices for sites cp2's settings have none for (CSES), by file extension. */
+const FALLBACK_LANGUAGES: Partial<Record<Site, Record<string, string[]>>> = {
+  cses: {
+    cpp: ['C\\+\\+ ?23', 'C\\+\\+ ?20', 'C\\+\\+ ?17', 'C\\+\\+'],
+    c: ['^C\\b(?!\\+)'],
+    py: ['PyPy ?3', 'CPython ?3', 'Python ?3'],
+  },
+};
+
+function languagePatterns(a: SubmitArgs): string[] {
+  if (a.languagePatterns.length) return a.languagePatterns;
+  const ext = (a.fileName.match(/\.([a-z0-9+]+)$/i)?.[1] ?? '').toLowerCase();
+  const lang = /^(cpp|cc|cxx|c\+\+)$/.test(ext) ? 'cpp' : ext === 'py' ? 'py' : ext;
+  return FALLBACK_LANGUAGES[a.ref.site]?.[lang] ?? [];
+}
+
+/** Pages the site shows right after accepting a submission. */
+const SUBMITTED = /\/(my|status)(\?|$)|\/submissions\/me|\/submissions\/\d+|\/submissions\?|\/submission\/\d+|\/result\/\d+/;
 
 async function submit(a: SubmitArgs): Promise<SubmitResult> {
   const ref = a.ref;
@@ -599,7 +757,7 @@ async function submit(a: SubmitArgs): Promise<SubmitResult> {
   }
   const tabId = tab.id!;
   const index = ref.site === 'codeforces' ? ref.taskId : (ref.index ?? '');
-  const args = [ref.site, a.code, a.fileName, a.languagePatterns, index, ref.taskId] as const;
+  const args = [ref.site, a.code, a.fileName, languagePatterns(a), index, ref.taskId] as const;
   let r = await runInPage(tabId, fillAndSubmit, [...args, false]);
   if (r?.noform) {
     await chrome.tabs.update(tabId, { url: submitPageUrl(ref) });
@@ -616,13 +774,13 @@ async function submit(a: SubmitArgs): Promise<SubmitResult> {
     }
   }
   if (!r?.ok) return { ok: false, message: r?.noform ? "couldn't find the submit form (are you logged in / registered for the contest?)" : r?.needsCaptcha ? 'captcha not completed' : (r?.message ?? 'submit failed') };
-  const landed = await waitForUrl(tabId, (u) => /\/(my|status)(\?|$)|\/submissions\/me|\/submissions\/\d+|\/submissions\?|\/submission\/\d+/.test(u), 20000);
+  const landed = await waitForUrl(tabId, (u) => SUBMITTED.test(u), 20000);
   if (!landed) {
     const err = await runInPage(tabId, readSubmitError, []);
     return { ok: false, message: err || 'the site did not accept the submission' };
   }
   const s = await load();
-  s.tracking = { ref, tabId, since: Date.now(), lastUpdate: Date.now(), submissionId: landed.match(/\/submission\/(\d+)/)?.[1] };
+  s.tracking = { ref, tabId, since: Date.now(), lastUpdate: Date.now(), submissionId: landed.match(/\/(?:submission|result)\/(\d+)/)?.[1] };
   await save(s);
   setBadge(tabId, '…', '#6e7681', 'Judging…');
   scheduleVerdictPoll();
@@ -687,6 +845,16 @@ async function verdictPoll(): Promise<void> {
     } catch {
       /* try again */
     }
+  } else if (t.ref.site === 'cses') {
+    // The result page has the verdict (CSES lists no submissions per task elsewhere).
+    if (t.submissionId && Date.now() - t.lastUpdate > 4000) {
+      try {
+        const url = `https://cses.fi/${t.ref.contestId}/result/${t.submissionId}/`;
+        await onRows(-1, await parseRemote<VerdictRow[]>('rows', await fetchText(url), url), true);
+      } catch {
+        /* try again */
+      }
+    }
   } else if (Date.now() - t.lastUpdate > 5000 || (!t.submissionId && Date.now() - t.since > 15000)) {
     try {
       const url = mySubmissionsUrl(t.ref);
@@ -699,9 +867,14 @@ async function verdictPoll(): Promise<void> {
   scheduleVerdictPoll();
 }
 
-// ---------------- toolbar icon ----------------
+// ---------------- toolbar popup ----------------
 
-const acks = new Map<string, number>();
+interface AckWait {
+  tabId?: number;
+  resolve: (r: { ok: boolean; message: string; result?: unknown }) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+const acks = new Map<string, AckWait>();
 
 function setBadge(tabId: number, text: string, color: string, title?: string): void {
   if (tabId < 0) return;
@@ -714,49 +887,190 @@ function setBadge(tabId: number, text: string, color: string, title?: string): v
     }, 5000);
 }
 
-function onAck(requestId: string, ok: boolean, message: string): void {
-  const tabId = acks.get(requestId);
+function onAck(requestId: string, ok: boolean, message: string, result?: unknown): void {
+  const w = acks.get(requestId);
+  if (!w) return;
   acks.delete(requestId);
-  if (tabId !== undefined) setBadge(tabId, ok ? '✓' : '✗', ok ? '#2ea043' : '#da3633', message);
+  clearTimeout(w.timer);
+  // The badge tells the result when the popup has closed meanwhile.
+  if (w.tabId !== undefined) setBadge(w.tabId, ok ? '✓' : '✗', ok ? '#2ea043' : '#da3633', message);
+  w.resolve({ ok, message, result });
 }
 
-/** Toolbar icon on a page that isn't a known judge: PDFs directly, anything else heuristically. */
+/** Sends an action to the VS Code window focused last and waits for its ack. `tabId`: where the badge goes. */
+function sendAction(action: BrowserAction, tabId: number | undefined, timeoutMs: number): Promise<{ ok: boolean; message: string; result?: unknown }> {
+  const requestId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => onAck(requestId, false, 'VS Code did not answer'), timeoutMs);
+    acks.set(requestId, { tabId, resolve, timer });
+    if (!connected()) {
+      connect();
+      onAck(requestId, false, 'VS Code is not connected (is cp2-bridge installed and VS Code open?)');
+    } else if (bridgeVersion >= 2) send({ type: 'action', requestId, action });
+    else if (action.kind === 'import') send({ type: 'icon', requestId, problem: action.problem, error: action.error });
+    else onAck(requestId, false, 'update cp2-bridge in VS Code: this version only relays imports');
+  });
+}
+
+/** Toolbar on a page that isn't a known judge: PDFs directly, anything else heuristically. */
 async function iconScrape(tab: chrome.tabs.Tab): Promise<ProblemData | null> {
   const pdf = pdfProblem(tab.url);
   if (pdf) return pdf;
-  // activeTab lets us inject into the page the icon was clicked on.
+  // activeTab (granted by opening the popup on this tab) lets us inject into the page.
   await chrome.scripting.executeScript({ target: { tabId: tab.id! }, files: ['content.js'] });
   return (await chrome.tabs.sendMessage(tab.id!, { type: 'scrape', generic: true })) as ProblemData | null;
 }
 
-chrome.action.onClicked.addListener(async (tab) => {
-  if (tab.id === undefined) return;
-  const tabId = tab.id;
+/** The tab's problem: the judge page's own, else a PDF or whatever samples the page has. */
+async function tabProblem(tab: chrome.tabs.Tab, info: PageInfo | null): Promise<{ problem: ProblemData | null; error?: string }> {
+  let problem = info?.problem ?? null;
+  if (problem) return { problem };
+  if (info?.kind === 'contest') return { problem: null, error: 'this is a contest page: open one of its problems' };
+  try {
+    problem = await iconScrape(tab);
+  } catch (e) {
+    return { problem: null, error: String((e as Error)?.message ?? e) };
+  }
+  return problem ? { problem } : { problem: null, error: 'this page has no problem cp2 can read' };
+}
+
+/** Old toolbar click: send the tab's problem straight into VS Code's active file. */
+async function popupImport(tab: chrome.tabs.Tab): Promise<PopupReply> {
+  const tabId = tab.id!;
   if (!connected()) {
     connect();
     setBadge(tabId, '✗', '#da3633', 'VS Code is not connected (is cp2-bridge installed and VS Code open?)');
-    return;
+    return { ok: false, message: 'VS Code is not connected (is cp2-bridge installed and VS Code open?)' };
   }
   setBadge(tabId, '…', '#6e7681');
   const info = await pageInfoOf(tabId);
-  let problem = info?.problem ?? null;
-  let error: string | undefined;
   if (info) await onInteract(tabId, info);
+  let { problem, error } = await tabProblem(tab, info);
   try {
-    if (!problem && info?.kind !== 'contest') problem = await iconScrape(tab);
-    problem = await withPdf(problem, tabId);
-    if (problem && !problem.tests.length && !problem.interactive) error = problem.note ?? "no samples found on this page";
+    problem = await complete(problem, tabId);
+    if (problem && !problem.tests.length && !problem.interactive) error = problem.note ?? 'no samples found on this page';
   } catch (e) {
     error = String((e as Error)?.message ?? e);
   }
-  if (!problem && !error) error = 'this page has no problem cp2 can read';
-  const requestId = Math.random().toString(36).slice(2);
-  acks.set(requestId, tabId);
-  send({ type: 'icon', requestId, problem: error && !problem?.tests.length ? null : problem, error });
-  setTimeout(() => {
-    if (acks.has(requestId)) onAck(requestId, false, 'VS Code did not answer');
-  }, 15000);
-});
+  return sendAction({ kind: 'import', problem: error && !problem?.tests.length ? null : problem, error }, tabId, 20000);
+}
+
+function contestUrl(r: Pick<ContestRef, 'site' | 'contestId' | 'cfKind' | 'groupId'>): string {
+  switch (r.site) {
+    case 'codeforces':
+      return r.cfKind === 'group' ? `https://codeforces.com/group/${r.groupId}/contest/${r.contestId}` : `https://codeforces.com/${r.cfKind === 'gym' ? 'gym' : 'contest'}/${r.contestId}`;
+    case 'atcoder':
+      return `https://atcoder.jp/contests/${r.contestId}`;
+    case 'qoj':
+      return `https://qoj.ac/contest/${r.contestId}`;
+    default:
+      return `https://cses.fi/${r.contestId}/list/`;
+  }
+}
+
+/** The contest a problem page belongs to (its task list is fetched when the files are written). */
+function contestOfProblem(p: ProblemData | null, known: ContestInfo | undefined): ContestInfo | null {
+  const r = p?.ref;
+  if (!r || p.anonymous || !r.contestId) return null;
+  if (!(r.site === 'codeforces' || r.site === 'atcoder' || r.site === 'qoj' || (r.site === 'cses' && /^\d+$/.test(r.contestId)))) return null;
+  const ref: ContestRef = { site: r.site, contestId: r.contestId, url: '', cfKind: r.cfKind === 'problemset' ? 'contest' : r.cfKind, groupId: r.groupId };
+  ref.url = contestUrl(ref);
+  if (known && contestKey(known.ref) === contestKey(ref)) return known;
+  return { ref, name: `${siteLabel(r.site)} ${r.contestId}`, tasks: null, seenAt: Date.now() };
+}
+
+/** Write Contest's contest: this page's, the one this problem is in, else the last contest page seen. */
+function contestFor(info: PageInfo | null, s: Saved): { contest: ContestInfo; fromTab: boolean } | null {
+  const own = info?.contest ?? contestOfProblem(info?.problem ?? null, s.lastContest?.info);
+  if (own) return { contest: own, fromTab: true };
+  return s.lastContest ? { contest: s.lastContest.info, fromTab: false } : null;
+}
+
+async function popupWriteContest(tab: chrome.tabs.Tab): Promise<PopupReply> {
+  const tabId = tab.id!;
+  const info = await pageInfoOf(tabId);
+  if (info) await onInteract(tabId, info);
+  const s = await load();
+  const c = contestFor(info, s);
+  if (!c) return { ok: false, message: 'open a contest (or one of its problems) first' };
+  if (c.fromTab && (!s.lastContest || contestKey(s.lastContest.info.ref) !== contestKey(c.contest.ref))) {
+    // Make it the contest VS Code shows too (the action carries it as well).
+    s.lastContest = { tabId, info: c.contest, at: Date.now() };
+    await save(s);
+  }
+  await sendFocus();
+  return sendAction({ kind: 'writeContest', contest: c.contest }, tabId, 30000);
+}
+
+/** Makes the tab the "current problem" (what Ctrl+Shift+I imports) without importing. */
+async function popupSetProblem(tab: chrome.tabs.Tab): Promise<PopupReply> {
+  const tabId = tab.id!;
+  const info = await pageInfoOf(tabId);
+  const { problem, error } = await tabProblem(tab, info);
+  if (!problem) return { ok: false, message: error ?? 'no problem on this page' };
+  await onInteract(tabId, info?.problem ? info : { kind: 'problem', site: problem.ref.site, url: tab.url ?? '', problem, contest: null });
+  setBadge(tabId, '✓', '#2ea043', `current problem: ${problem.name}`);
+  const what = problem.anonymous ? problem.name : `${shortProblemId(problem.ref)} (${problem.name})`;
+  return { ok: true, message: `${what} is the current problem: Ctrl+Shift+I in VS Code imports it${connected() ? '' : ' (once VS Code is connected)'}` };
+}
+
+const RESTRICTED = /^(chrome|edge|brave|opera|vivaldi|about|devtools|view-source|chrome-search|chrome-untrusted):|^https:\/\/(chrome\.google\.com\/webstore|chromewebstore\.google\.com|microsoftedge\.microsoft\.com\/addons)/i;
+
+function popupProblem(p: ProblemData): PopupProblem {
+  return { name: p.name, id: p.anonymous ? '' : shortProblemId(p.ref), anonymous: !!p.anonymous, samples: p.tests.length, interactive: !!p.interactive };
+}
+
+async function popupInfo(tabId: number): Promise<PopupInfo> {
+  if (!connected()) connect();
+  let tab: chrome.tabs.Tab | null = null;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    /* closed */
+  }
+  const url = tab?.url ?? '';
+  const info = await pageInfoOf(tabId);
+  const s = await load();
+  let t: PopupTab;
+  const pdf = pdfProblem(url);
+  if (info?.problem) t = { kind: 'problem', problem: popupProblem(info.problem) };
+  else if (info?.contest) t = { kind: 'contest', contest: { name: info.contest.name, id: `${siteLabel(info.contest.ref.site)} ${info.contest.ref.contestId}`, tasks: info.contest.tasks?.length ?? null } };
+  else if (info?.kind === 'submissions') t = { kind: 'submissions' };
+  else if (pdf) t = { kind: 'pdf', problem: popupProblem(pdf) };
+  else if (!url || RESTRICTED.test(url)) t = { kind: 'restricted' };
+  else t = { kind: 'page' };
+  const c = contestFor(info, s);
+  const lp = s.lastProblem;
+  return {
+    connected: connected(),
+    bridgeVersion: connected() ? bridgeVersion : 0,
+    browser: await browserName,
+    tab: t,
+    contest: c ? { name: c.contest.name, id: `${siteLabel(c.contest.ref.site)} ${c.contest.ref.contestId}`, fromTab: c.fromTab } : null,
+    current: lp ? { name: lp.data.name, id: lp.data.anonymous ? '' : shortProblemId(lp.data.ref), thisTab: lp.tabId === tabId && (!info?.problem || problemKey(info.problem.ref) === problemKey(lp.data.ref)) } : null,
+  };
+}
+
+async function popupStatus(): Promise<PopupStatusReply> {
+  if (!connected()) return { ok: false, message: 'VS Code is not connected' };
+  if (bridgeVersion < 2) return { ok: false, message: "update cp2-bridge in VS Code to see its active file here" };
+  const r = await sendAction({ kind: 'status' }, undefined, 3000);
+  return r.ok ? { ok: true, status: r.result as VscodeStatus } : { ok: false, message: r.message };
+}
+
+async function onPopup(m: PopupRequest): Promise<PopupInfo | PopupStatusReply | PopupReply> {
+  if (m.op === 'info') return popupInfo(m.tabId);
+  if (m.op === 'status') return popupStatus();
+  const tab = await chrome.tabs.get(m.tabId);
+  const run: Record<PopupAction, (t: chrome.tabs.Tab) => Promise<PopupReply>> = {
+    import: popupImport,
+    writeContest: popupWriteContest,
+    setProblem: popupSetProblem,
+    // Submit can take a while (captchas, slow judges); the popup usually closes first, then the badge tells.
+    submit: (t) => sendAction({ kind: 'submit' }, t.id, 300000),
+  };
+  return run[m.action](tab);
+}
 
 // ---------------- lifecycle ----------------
 

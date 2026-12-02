@@ -66,6 +66,27 @@ export interface ResultVM {
   diffExpected?: DiffMark;
   diffReceived?: DiffMark;
   transcript?: TranscriptLine[];
+  /** Produced by running only this case: fold by the verdict even when it's the same as last time. */
+  solo?: boolean;
+  /** Runtime errors: where it happened. */
+  crash?: CrashVM;
+}
+
+export interface CrashVM {
+  /** found: `line` etc. are set. locating: gdb is rerunning it. unknown: nothing says where (click tries anyway). */
+  state: 'found' | 'locating' | 'unknown';
+  /** The file, when it isn't the solution itself (a grader, a header). */
+  file?: string;
+  line?: number;
+  func?: string;
+  /** "← dfs:8 ← dfs:9 ×3 ← main:18" */
+  callers?: string;
+  /** The library function it failed inside ("std::vector::at"). */
+  callee?: string;
+  /** "SEGV", "signed integer overflow", … */
+  kind?: string;
+  /** state unknown: why. */
+  reason?: string;
 }
 
 export interface CaseVM {
@@ -191,6 +212,8 @@ export type FromWebview =
   | { type: 'runCase'; key: string }
   | { type: 'stop' }
   | { type: 'addCase' }
+  /** Remove every case the user made (typed, generated, kept); samples and text-file cases stay. */
+  | { type: 'clearCases' }
   | { type: 'deleteCase'; key: string }
   | { type: 'hideCase'; key: string }
   /** `seq` numbers every edit the webview sends (one counter for the whole sidebar). */
@@ -200,6 +223,8 @@ export type FromWebview =
   | { type: 'keep'; key: string }
   | { type: 'open'; key: string; field: TextField }
   | { type: 'diff'; key: string }
+  /** Step through where a case crashed. */
+  | { type: 'crash'; key: string }
   | { type: 'import' }
   | { type: 'submit' }
   | { type: 'setting'; patch: Partial<ProblemSettingsVM> }

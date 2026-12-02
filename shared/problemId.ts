@@ -1,7 +1,7 @@
 // Identifies problems and contests from judge URLs.
 // Shared by the VS Code extension, the bridge and the browser extension.
 
-export type Site = 'codeforces' | 'atcoder' | 'dmoj' | 'qoj' | 'ojuz' | 'orac2' | 'web';
+export type Site = 'codeforces' | 'atcoder' | 'dmoj' | 'qoj' | 'ojuz' | 'orac2' | 'cses' | 'yosupo' | 'web';
 
 /** Kind of Codeforces contest the problem lives in (decides URLs for submitting). */
 export type CfKind = 'contest' | 'gym' | 'problemset' | 'group';
@@ -10,7 +10,10 @@ export interface ProblemRef {
   site: Site;
   /** Contest the problem was opened from ('' when the site's problem ids are global). */
   contestId: string;
-  /** Codeforces: problem index ("D2"). AtCoder: task screen name ("abc400_c"). DMOJ: problem code. Web: the URL. */
+  /**
+   * Codeforces: problem index ("D2"). AtCoder: task screen name ("abc400_c"). DMOJ: problem code. CSES: task number
+   * ("1068"), or the letter in a contest ("A"). Library Checker: problem name ("aplusb"). Web: the URL.
+   */
   taskId: string;
   /** Label shown on the site ("D2", "C", "Ex"). For AtCoder this comes from the page, not the URL. */
   index?: string;
@@ -34,9 +37,11 @@ const DMOJ_HOST = /(^|\.)dmoj\.ca$/i;
 const QOJ_HOST = /(^|\.)qoj\.ac$/i;
 const OJUZ_HOST = /(^|\.)oj\.uz$/i;
 const ORAC_HOST = /(^|\.)orac2\.info$/i;
+const CSES_HOST = /(^|\.)cses\.fi$/i;
+const YOSUPO_HOST = /^judge\.yosupo\.jp$/i;
 
 /** Sites whose problem ids are unique on their own (the contest is not part of the identity). */
-const GLOBAL_IDS = new Set<Site>(['dmoj', 'qoj', 'ojuz', 'orac2', 'web']);
+const GLOBAL_IDS = new Set<Site>(['dmoj', 'qoj', 'ojuz', 'orac2', 'yosupo', 'web']);
 
 function safeUrl(url: string): URL | null {
   try {
@@ -56,6 +61,8 @@ export function siteOfUrl(url: string): Site | null {
   if (QOJ_HOST.test(h)) return 'qoj';
   if (OJUZ_HOST.test(h)) return 'ojuz';
   if (ORAC_HOST.test(h)) return 'orac2';
+  if (CSES_HOST.test(h)) return 'cses';
+  if (YOSUPO_HOST.test(h)) return 'yosupo';
   return null;
 }
 
@@ -96,6 +103,17 @@ export function parseProblemUrl(url: string): ProblemRef | null {
     case 'orac2': {
       const m = p.match(/^\/problem\/(\d+)$/);
       return m ? { site: 'orac2', contestId: '', taskId: m[1], url: `https://orac2.info/problem/${m[1]}/` } : null;
+    }
+    case 'cses': {
+      // /problemset/task/1068, courses (/alon/task/1068: the same task numbers), contests (/637/task/A)
+      const m = p.match(/^\/([A-Za-z0-9_-]+)\/task\/([A-Za-z0-9]+)$/);
+      if (!m) return null;
+      const task = /^\d+$/.test(m[2]) ? m[2] : m[2].toUpperCase();
+      return { site: 'cses', contestId: m[1], taskId: task, index: task, url: `https://cses.fi/${m[1]}/task/${task}` };
+    }
+    case 'yosupo': {
+      const m = p.match(/^\/problem\/([A-Za-z0-9_]+)$/);
+      return m ? { site: 'yosupo', contestId: '', taskId: m[1], index: m[1], url: `https://judge.yosupo.jp/problem/${m[1]}` } : null;
     }
   }
   return null;
@@ -139,13 +157,19 @@ export function parseContestUrl(url: string): ContestRef | null {
       const m = p.match(/^\/contest\/(\d+)(\/(standings|submissions))?$/);
       return m ? { site: 'qoj', contestId: m[1], url: `https://qoj.ac/contest/${m[1]}` } : null;
     }
+    case 'cses': {
+      // Only real contests (numbered, tasks A, B, ...). The problem set and courses list hundreds of tasks.
+      const m = p.match(/^\/(\d+)(\/(list|scores|stats|messages))?$/);
+      return m ? { site: 'cses', contestId: m[1], url: `https://cses.fi/${m[1]}/list/` } : null;
+    }
   }
   return null;
 }
 
 /** Stable identity for a problem: same for contest and problemset URLs of one Codeforces problem. */
 export function problemKey(ref: Pick<ProblemRef, 'site' | 'contestId' | 'taskId'>): string {
-  if (GLOBAL_IDS.has(ref.site)) return `${ref.site}::${ref.site === 'web' ? ref.taskId : ref.taskId.toLowerCase()}`;
+  // CSES task numbers are global (courses reuse them); contest letters are not.
+  if (GLOBAL_IDS.has(ref.site) || (ref.site === 'cses' && /^\d+$/.test(ref.taskId))) return `${ref.site}::${ref.site === 'web' ? ref.taskId : ref.taskId.toLowerCase()}`;
   const task = ref.site === 'codeforces' ? ref.taskId.toUpperCase() : ref.taskId.toLowerCase();
   return `${ref.site}:${ref.contestId.toLowerCase()}:${task}`;
 }
@@ -178,6 +202,10 @@ export function shortProblemId(ref: ProblemRef): string {
       return `oj.uz ${ref.taskId}`;
     case 'orac2':
       return `ORAC ${ref.taskId}`;
+    case 'cses':
+      return /^\d+$/.test(ref.taskId) ? `CSES ${ref.taskId}` : `CSES ${ref.contestId} ${ref.taskId}`;
+    case 'yosupo':
+      return `LC ${ref.taskId}`;
     default: {
       const u = safeUrl(ref.url);
       return u ? u.hostname.replace(/^www\./, '') + (u.pathname.length > 1 ? u.pathname.replace(/\/+$/, '').slice(-24) : '') : ref.url.slice(0, 32);
@@ -186,12 +214,12 @@ export function shortProblemId(ref: ProblemRef): string {
 }
 
 export function siteLabel(site: Site): string {
-  return { codeforces: 'CF', atcoder: 'AtCoder', dmoj: 'DMOJ', qoj: 'QOJ', ojuz: 'oj.uz', orac2: 'ORAC', web: 'web' }[site];
+  return { codeforces: 'CF', atcoder: 'AtCoder', dmoj: 'DMOJ', qoj: 'QOJ', ojuz: 'oj.uz', orac2: 'ORAC', cses: 'CSES', yosupo: 'Library Checker', web: 'web' }[site];
 }
 
 /** Sites cp2 can submit to. */
 export function canSubmit(site: Site): boolean {
-  return site === 'codeforces' || site === 'atcoder' || site === 'dmoj';
+  return site === 'codeforces' || site === 'atcoder' || site === 'dmoj' || site === 'cses';
 }
 
 /** File stem for a problem in a contest folder: "D2" -> "d2", "Ex" -> "ex", "bts24d" -> "bts24d". */
@@ -203,6 +231,7 @@ export function fileStemForIndex(index: string): string {
 export function submitPageUrl(ref: ProblemRef): string {
   if (ref.site === 'atcoder') return `https://atcoder.jp/contests/${ref.contestId}/submit?taskScreenName=${ref.taskId}`;
   if (ref.site === 'dmoj') return `https://dmoj.ca/problem/${ref.taskId}/submit`;
+  if (ref.site === 'cses') return `https://cses.fi/${ref.contestId}/submit/${ref.taskId}/`;
   const idx = problemIndex(ref);
   switch (ref.cfKind) {
     case 'gym':
@@ -220,6 +249,8 @@ export function submitPageUrl(ref: ProblemRef): string {
 export function mySubmissionsUrl(ref: ProblemRef): string {
   if (ref.site === 'atcoder') return `https://atcoder.jp/contests/${ref.contestId}/submissions/me`;
   if (ref.site === 'dmoj') return `https://dmoj.ca/problem/${ref.taskId}`;
+  // CSES has no list of your submissions per task; its task page links them in the sidebar.
+  if (ref.site === 'cses') return `https://cses.fi/${ref.contestId}/task/${ref.taskId}/`;
   switch (ref.cfKind) {
     case 'gym':
       return `https://codeforces.com/gym/${ref.contestId}/my`;

@@ -911,3 +911,71 @@ label.check {
   font-family: var(--vscode-editor-font-family, monospace);
   font-size: 0.92em;
 }
+
+/* ---------- where a runtime error happened ---------- */
+.crash[hidden] {
+  display: none;
+}
+.crash {
+  display: flex;
+  align-items: baseline;
+  gap: 0;
+  margin: 2px 0 4px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  border-left: 2px solid var(--vscode-errorForeground);
+  background: color-mix(in srgb, var(--vscode-errorForeground) 10%, transparent);
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 0.9em;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.crash > * {
+  flex: none;
+}
+.crash .codicon {
+  margin-right: 5px;
+  align-self: center;
+  color: var(--vscode-errorForeground);
+}
+.crash:hover,
+.crash:focus-visible {
+  background: color-mix(in srgb, var(--vscode-errorForeground) 18%, transparent);
+  outline: none;
+}
+.crash-where {
+  font-weight: 600;
+  color: var(--vscode-errorForeground);
+}
+.crash-in {
+  color: var(--muted);
+}
+.crash-fn {
+  color: var(--vscode-symbolIcon-functionForeground, var(--vscode-foreground));
+}
+.crash-callee {
+  color: var(--muted);
+}
+.crash-callers {
+  color: var(--muted);
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.crash.locating,
+.crash.unknown {
+  border-left-color: var(--muted);
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+}
+.crash.locating .codicon,
+.crash.unknown .codicon {
+  color: var(--muted);
+}
+.crash.unknown:hover {
+  color: var(--vscode-foreground);
+}

@@ -40,9 +40,21 @@ export function wrapWithLimits(cmd: string[], limits: Limits): string[] {
   return ['/bin/sh', '-c', `ulimit -s ${kb} 2>/dev/null; ulimit -f ${fsize / 512} 2>/dev/null; exec "$@"`, 'sh', ...cmd];
 }
 
+let runEnv: NodeJS.ProcessEnv | undefined;
+
+/** The environment programs run in: UBSan prints a stack trace with its report (so cp2 can say where it happened). */
+export function programEnv(): NodeJS.ProcessEnv {
+  if (!runEnv) {
+    runEnv = { ...process.env };
+    const u = runEnv.UBSAN_OPTIONS ?? '';
+    if (!/print_stacktrace/.test(u)) runEnv.UBSAN_OPTIONS = u ? `${u}:print_stacktrace=1` : 'print_stacktrace=1';
+  }
+  return runEnv;
+}
+
 export function spawnLimited(cmd: string[], cwd: string, limits: Limits, stdio: SpawnOptions['stdio'], env?: NodeJS.ProcessEnv): ChildProcess {
   const full = wrapWithLimits(cmd, limits);
-  return spawn(full[0], full.slice(1), { cwd, stdio, env: env ?? process.env, windowsHide: true });
+  return spawn(full[0], full.slice(1), { cwd, stdio, env: env ?? programEnv(), windowsHide: true });
 }
 
 export type StdinSpec = { file: string } | { text: string } | 'ignore';

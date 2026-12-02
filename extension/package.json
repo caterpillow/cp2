@@ -53,6 +53,9 @@
       { "command": "cp2.clearBuildCache", "title": "Clear Build Cache", "category": "cp2" },
       { "command": "cp2.showLog", "title": "Show Log", "category": "cp2" }
     ],
+    "debuggers": [
+      { "type": "cp2-crash", "label": "cp2 crash trace", "hiddenWhen": "true" }
+    ],
     "keybindings": [
       { "key": "ctrl+shift+r", "mac": "cmd+shift+r", "command": "cp2.runAll" },
       { "key": "ctrl+shift+i", "mac": "cmd+shift+i", "command": "cp2.import" }
@@ -72,6 +75,9 @@
       { "id": "cp2.verdict.judging1", "description": "Judging (breathing) shade 1", "defaults": { "dark": "#b1bac4", "light": "#57606a", "highContrast": "#b1bac4", "highContrastLight": "#57606a" } },
       { "id": "cp2.verdict.judging2", "description": "Judging (breathing) shade 2", "defaults": { "dark": "#8b949e", "light": "#6e7781", "highContrast": "#8b949e", "highContrastLight": "#6e7781" } },
       { "id": "cp2.verdict.judging3", "description": "Judging (breathing) shade 3", "defaults": { "dark": "#6e7681", "light": "#8c959f", "highContrast": "#6e7681", "highContrastLight": "#8c959f" } },
+      { "id": "cp2.crash.operationBackground", "description": "Crash view: background of the operation that failed (or the call into the next frame)", "defaults": { "dark": "#f8514966", "light": "#ff818266", "highContrast": "#f8514999", "highContrastLight": "#ff818299" } },
+      { "id": "cp2.crash.operationBorder", "description": "Crash view: border of the operation that failed", "defaults": { "dark": "#f85149", "light": "#cf222e", "highContrast": "#f85149", "highContrastLight": "#cf222e" } },
+      { "id": "cp2.crash.lineBackground", "description": "Crash view: background of the line shown", "defaults": { "dark": "#f8514922", "light": "#ff81821f", "highContrast": "#f8514933", "highContrastLight": "#ff818233" } },
       { "id": "cp2.verdict.judging4", "description": "Judging (breathing) shade 4", "defaults": { "dark": "#545d68", "light": "#afb8c1", "highContrast": "#545d68", "highContrastLight": "#afb8c1" } }
     ],
     "configuration": {

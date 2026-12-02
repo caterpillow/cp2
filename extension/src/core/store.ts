@@ -466,6 +466,22 @@ export class Problem {
     this.scheduleSave();
   }
 
+  /**
+   * Removes every case the user made here (typed, generated, Keep copies). Imported samples and text-file cases stay.
+   * Returns how many went (their files go to the trash, so undo brings them back).
+   */
+  async clearManual(): Promise<number> {
+    const gone = this.meta.cases.filter((c) => c.origin !== 'imported');
+    if (!gone.length) return 0;
+    const keys = new Set(gone.map((c) => storedKey(c.id)));
+    this.meta.cases = this.meta.cases.filter((c) => c.origin === 'imported');
+    this.meta.order = this.meta.order.filter((k) => !keys.has(k));
+    this.meta.pinned = this.meta.pinned.filter((k) => !keys.has(k));
+    for (const c of gone) await this.trashCase(c.id);
+    this.scheduleSave();
+    return gone.length;
+  }
+
   /** A new manual case from files on disk (generated tests can be big: they never pass through a string). */
   async addCaseFromFiles(input: string, expected: string | null, afterKey?: string): Promise<StoredCase> {
     const c: StoredCase = { id: randomId(8), origin: 'manual' };

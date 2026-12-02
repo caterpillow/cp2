@@ -4,8 +4,10 @@ import { parseContestUrl, parseProblemUrl, Site, siteOfUrl } from '../../../shar
 import type { ContestInfo, ProblemData } from '../../../shared/protocol';
 import { scrapeAcContest, scrapeAcTask } from './atcoder';
 import { scrapeCfContest, scrapeCfProblem, scrapeCfProblemsPage } from './codeforces';
+import { parseCsesResult, scrapeCsesContest, scrapeCsesProblem } from './cses';
 import { scrapeDmojContest, scrapeDmojProblem, scrapeGeneric, scrapeOjuzProblem, scrapeOracProblem, scrapeQojContest, scrapeQojProblem } from './sites';
 import { parseAcSubmissions, parseCfSubmissions, parseDmojSubmissions, VerdictRow } from './verdicts';
+import { scrapeYosupoDom } from './yosupo';
 
 export type PageKind = 'problem' | 'problems' | 'contest' | 'submissions' | 'other';
 
@@ -29,6 +31,8 @@ function isSubmissionsPath(site: Site, path: string): boolean {
       return /\/submissions(\/me)?$/.test(path);
     case 'dmoj':
       return /^\/submission\/\d+$/.test(path) || /^\/submissions\//.test(path) || /\/submissions\//.test(path);
+    case 'cses':
+      return /\/result\/\d+$/.test(path);
     default:
       return /submission/.test(path);
   }
@@ -48,6 +52,12 @@ function scrapeProblem(site: Site, doc: Document, url: string): ProblemData | nu
       return scrapeOjuzProblem(doc, url);
     case 'orac2':
       return scrapeOracProblem(doc, url);
+    case 'cses':
+      return scrapeCsesProblem(doc, url);
+    case 'yosupo': {
+      const ref = parseProblemUrl(url);
+      return ref ? scrapeYosupoDom(doc, ref) : null;
+    }
     default:
       return null;
   }
@@ -63,6 +73,8 @@ function scrapeContest(site: Site, doc: Document, url: string): ContestInfo | nu
       return scrapeDmojContest(doc, url);
     case 'qoj':
       return scrapeQojContest(doc, url);
+    case 'cses':
+      return scrapeCsesContest(doc, url);
     default:
       return null;
   }
@@ -121,6 +133,8 @@ export function submissionRows(doc: Document, url: string): VerdictRow[] {
       return parseCfSubmissions(doc);
     case 'dmoj':
       return parseDmojSubmissions(doc);
+    case 'cses':
+      return parseCsesResult(doc, url);
     default:
       return parseAcSubmissions(doc);
   }

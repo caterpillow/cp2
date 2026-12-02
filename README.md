@@ -12,12 +12,21 @@ sends problems from the judge to VS Code. Inspired by [CPH](https://github.com/a
 - **Undo / redo** in the sidebar: `Ctrl+Z`, and `Ctrl+R` (or `Ctrl+Y` / `Ctrl+Shift+Z`). Typing, deleting, Keep,
   Gen case, moving, pinning and showing / hiding files are undoable (deleted cases come back with their files for a
   day). Importing samples isn't undoable itself (it also relinks the file), but what you did before it still is.
-- **Sidebar:** cases turn green or red, and after a run the passing ones fold up (like CPH). Drag to reorder, pin to
+- **Sidebar:** cases turn green or red, and after a run the passing ones fold up (like CPH). Folding only happens
+  when a case goes from passing to failing or back (or when you run that case on its own with its ▶): a failing case
+  you folded stays folded while it keeps failing, and a passing one you opened stays open. Scrolling the list sticks
+  to the list, so a big case passing under the pointer doesn't take over the wheel. Drag to reorder, pin to
   the top, first difference highlighted, line numbers, line wrap toggle,
   comparison modes (standard, first line, precision, custom checker), stdio-interactive problems with a judge or a
   chat-style manual run, extra files to compile with (graders, headers), and a "judge flags" mode for tight time limits.
 - **Stress testing** (WA and RE) with sus / brute / gen pickers, parallel workers, and a search for a smaller failing test.
 - **Generate test case:** pick a generator (or let **Set up** make `gen.cpp`), then **Gen case** adds a random test.
+- **Clear** (next to Gen case) removes the cases you made (typed, generated, kept), leaving imported samples and text
+  files. Importing a *different* problem into a linked file does the same. Both are undoable.
+- **Where it crashed:** a runtime error shows its line and function in the case (`line 5 in get(int) ← dfs:8 ← main:18`),
+  read from the sanitizer report, the assert message or the Python traceback, or from a rerun under gdb when the
+  program said nothing (plain segfaults, uncaught exceptions). Click it to step through the stack in the editor (see
+  [Crash view](#crash-view)).
 - **Fast compiles:** a cache plus automatic precompiled `bits/stdc++.h` / `bits/extc++.h`, about 4× faster.
 - **Browser:** `Ctrl+Shift+I` imports the samples of the problem page you used last. **Write Contest** creates
   `a.cpp`, `b.cpp`, … for a whole contest. **Submit** sends your code, and verdicts colour the explorer
@@ -29,9 +38,11 @@ sends problems from the judge to VS Code. Inspired by [CPH](https://github.com/a
 | AtCoder | ✓ | ✓ (also before the start, from the standings) | ✓ |
 | DMOJ | ✓ | ✓ | ✓ |
 | QOJ | ✓ (HTML or PDF statements) | ✓ | – |
+| CSES (problem set, courses, contests) | ✓ | ✓ (contests: `cses.fi/<n>/list/`) | ✓ (not yet tried with a logged-in account) |
+| Library Checker (judge.yosupo.jp) | ✓ (from its public API) | – | – |
 | oj.uz, ORAC | ✓ (from the PDF statement) | – | – |
 | A PDF open in a tab (browser viewer or Adobe Acrobat's extension) | ✓ samples only, file not linked | – | – |
-| Any other page | ✓ via the toolbar icon (best effort) | – | – |
+| Any other page | ✓ via the toolbar menu's Import (best effort) | – | – |
 
 **A PDF with several problems** (a contest's statements in one file): select, roughly, the part with the samples you
 want in the browser's PDF viewer, then import; only the samples in the selection come in. Nothing selected: all of
@@ -126,7 +137,7 @@ Reload VS Code after installing. The cp2 icon appears in the activity bar.
 | `Ctrl+Shift+R` | run all test cases (`cp2.runAll`) |
 | `Ctrl+Z` / `Ctrl+R` in the sidebar | undo / redo (also `Ctrl+Y`, `Ctrl+Shift+Z`) |
 | `Ctrl+Shift+I` | import the samples of the problem page you used last in the browser |
-| toolbar icon | send the current page's problem straight into the active file (works on any page or PDF) |
+| toolbar icon | opens cp2's menu for the current tab (see [Toolbar menu](#toolbar-menu)) |
 | status bar | the browser's current problem (click to import) and contest (problem letters, ✓/✗, time left) |
 | right-click a folder → **cp2: Write Contest Here** | create `a.cpp`, `b.cpp`, … filled with your snippet (`cp2.newFile.snippet`, default `tmpcf`), each linked to its problem |
 
@@ -147,6 +158,42 @@ Reload VS Code after installing. The cp2 icon appears in the activity bar.
   (testlib order), and exit code 0 means accepted.
 - **Interactive judges** receive the test case on stdin first, then the conversation (or as `argv[1]`, testlib style).
   Exit 0 = accepted.
+
+## Crash view
+
+Clicking a case's crash line opens VS Code's debugger UI on the stack trace. Nothing is running: cp2 replays
+the frames it read, so it's instant and works on any crash it could place.
+
+- The floating debug toolbar moves between calls. **Step Into** (F11) goes towards the crash, including into library
+  frames (`stl_vector.h`). **Step Out** (Shift+F11) goes to the caller. **Step Over** (F10) goes to the next caller in your
+  own code. **Restart** returns to the crash, and **Continue** / **Stop** leave.
+- The frame's line is highlighted, and the operation on it gets a stronger colour: the failing subscript or
+  expression, or the call into the next frame (`get(100000)`, `w.at(7)`). The cursor moves there. The error message
+  shows under the line.
+- When gdb read the stack (it reruns the case under gdb when it's installed), the Variables view and hovers show
+  each frame's arguments and locals as they were at the crash.
+- Clicking or typing in an editor leaves the crash view, and so does running the tests again.
+- If nothing says where it crashed (no `-g`, as with the judge flags, or no gdb), cp2 says so in a notification.
+
+Colours: `cp2.crash.operationBackground`, `cp2.crash.operationBorder`, `cp2.crash.lineBackground`
+(`workbench.colorCustomizations`). UBSan's own reports include a stack trace because cp2 runs programs with
+`UBSAN_OPTIONS=print_stacktrace=1` (added to yours if you set it).
+
+### Toolbar menu
+
+Click the cp2 icon in the browser. The menu shows whether VS Code is connected, what cp2 sees on this tab (a
+problem, a contest, a PDF, or nothing it knows), and VS Code's active file with the problem it's linked to.
+
+- **Import samples into <file>**: puts this page's samples into VS Code's active file. Works on any page or PDF
+  (best effort on pages that aren't judges).
+- **Write contest files…**: writes a.cpp, b.cpp, … for this page's contest (or the one this problem is in, or the
+  last contest page you opened). VS Code asks for the folder (switch to its window).
+- **Submit <file>**: submits VS Code's active file to the problem it's linked to.
+- **Set as current problem**: makes this tab the problem Ctrl+Shift+I imports, without importing now.
+
+Items that don't apply are greyed out with the reason. The result appears in the menu, and on the icon's badge if you
+closed it. Chrome and Brave can both be connected at once: VS Code follows the browser you used last, and
+**cp2 bridge: Show Status** lists the connected browsers.
 
 ## Settings worth knowing
 
@@ -179,7 +226,7 @@ files are copied in the first time each file is opened, and never modified.
 ## Troubleshooting
 
 - **cp2: Show Log** prints compiler commands, precompiled-header builds and bridge events.
-- **cp2 bridge: Show Status** says whether the browser is connected. The toolbar icon's tooltip says the same from
+- **cp2 bridge: Show Status** says whether the browser is connected. The toolbar menu's header says the same from
   the browser's side.
 - After reloading the browser extension, reload open judge tabs (or just click in them).
 - Submitting fills in the site's own form in your logged-in browser. If a site redesigns its submit page this can

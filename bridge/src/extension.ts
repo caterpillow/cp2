@@ -3,7 +3,11 @@
 // extension and relays to cp2 through VS Code commands, which work across extension hosts.
 //
 // With several VS Code windows, the first one to bind the port is the leader; the others connect
-// to it as peers. Icon-click imports go to the window that was focused last.
+// to it as peers. Toolbar popup actions go to the window that was focused last.
+//
+// Several browsers (Chrome and Brave, say) can be connected at once. The one used most recently
+// (its last page interaction or toolbar action) owns the focus VS Code shows, and requests from
+// VS Code go to it, so "import the problem I used last" scrapes in the browser it was used in.
 
 import * as crypto from 'crypto';
 import * as fs from 'fs';
@@ -12,14 +16,16 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { WebSocket, WebSocketServer } from 'ws';
-import { BridgeEvent, BridgeState, BridgeToBrowser, BrowserRequest, BrowserToBridge, CMD_BRIDGE_ACK, CMD_BRIDGE_EVENT, CMD_BRIDGE_REQUEST, CMD_BRIDGE_SNIPPET, CMD_BRIDGE_STATE, DEFAULT_BRIDGE_PORT, FocusState } from '../../shared/protocol';
+import { BridgeEvent, BridgeState, BridgeToBrowser, BrowserAction, BrowserRequest, BrowserToBridge, CMD_BRIDGE_ACK, CMD_BRIDGE_EVENT, CMD_BRIDGE_REQUEST, CMD_BRIDGE_SNIPPET, CMD_BRIDGE_STATE, DEFAULT_BRIDGE_PORT, FocusState, PROTOCOL_VERSION } from '../../shared/protocol';
 import { findSnippet } from './snippets';
 
 type PeerToLeader =
   | { type: 'peerHello'; token: string; windowId: string; lastFocus: number }
   | { type: 'peerFocus'; lastFocus: number }
   | { type: 'peerRequest'; id: string; op: BrowserRequest['op']; args: unknown }
-  | { type: 'peerAck'; requestId: string; ok: boolean; message: string };
+  /** Asks the leader which browsers are connected (answered with a peerResponse). */
+  | { type: 'peerBrowsers'; id: string }
+  | { type: 'peerAck'; requestId: string; ok: boolean; message: string; result?: unknown };
 
 type LeaderToPeer = { type: 'event'; ev: BridgeEvent } | { type: 'peerResponse'; id: string; ok: boolean; result?: unknown; error?: string };
 
@@ -27,6 +33,19 @@ interface Pending {
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
   timer: NodeJS.Timeout;
+}
+
+/** A connected browser extension. */
+interface BrowserConn {
+  sock: WebSocket;
+  /** "Chrome", "Brave", ... ("browser" for v1 extensions, which don't say). */
+  name: string;
+  instance: string;
+  version: number;
+  connectedAt: number;
+  /** Last time the user used this browser (page interaction, toolbar action); 0: not yet known. */
+  lastUsed: number;
+  focus: FocusState | null;
 }
 
 const rid = () => crypto.randomBytes(8).toString('hex');
@@ -60,10 +79,14 @@ export class Bridge implements vscode.Disposable {
   // leader
   private server: http.Server | null = null;
   private wss: WebSocketServer | null = null;
-  private browsers: WebSocket[] = [];
+  private browsers: BrowserConn[] = [];
+  /** The browser whose focus VS Code was last told about. */
+  private focusFrom: BrowserConn | null = null;
+  private focusJson = '';
   private peers = new Map<WebSocket, { windowId: string; lastFocus: number }>();
   private browserPending = new Map<string, Pending>();
-  private iconRoutes = new Map<string, WebSocket | null>();
+  /** Popup action -> the browser that asked, which gets the ack. */
+  private actionRoutes = new Map<string, { sock: WebSocket; at: number }>();
   private pingTimer: NodeJS.Timeout | null = null;
   // peer
   private leader: WebSocket | null = null;
@@ -93,7 +116,7 @@ export class Bridge implements vscode.Disposable {
       await this.listen(this.port());
       this.role = 'leader';
       this.log.appendLine(`leader on 127.0.0.1:${this.port()}`);
-      this.pingTimer = setInterval(() => this.browsers.forEach((b) => this.sendTo(b, { type: 'ping' })), 20000);
+      this.pingTimer = setInterval(() => this.browsers.forEach((b) => this.sendTo(b.sock, { type: 'ping' })), 20000);
     } catch (e: any) {
       if (e?.code === 'EADDRINUSE') this.connectPeer();
       else {
@@ -133,17 +156,22 @@ export class Bridge implements vscode.Disposable {
   private onConnection(sock: WebSocket, req: http.IncomingMessage): void {
     const origin = req.headers.origin ?? '';
     if (/^(chrome|moz|safari-web)-extension:\/\//.test(origin)) {
-      this.browsers.push(sock);
+      const conn: BrowserConn = { sock, name: 'browser', instance: origin, version: 1, connectedAt: Date.now(), lastUsed: 0, focus: null };
+      this.browsers.push(conn);
       sock.on('message', (data) => {
         try {
-          this.onBrowser(sock, JSON.parse(String(data)) as BrowserToBridge);
+          this.onBrowser(conn, JSON.parse(String(data)) as BrowserToBridge);
         } catch (e) {
           this.log.appendLine(`bad browser message: ${e}`);
         }
       });
       sock.on('close', () => {
-        this.browsers = this.browsers.filter((b) => b !== sock);
-        if (!this.browsers.length) this.broadcast({ type: 'connection', connected: false });
+        this.browsers = this.browsers.filter((b) => b !== conn);
+        this.log.appendLine(`${conn.name} disconnected`);
+        if (!this.browsers.length) {
+          this.focusFrom = null;
+          this.broadcast({ type: 'connection', connected: false });
+        } else if (this.focusFrom === conn) this.syncFocus();
       });
       sock.on('error', () => undefined);
       return;
@@ -186,38 +214,46 @@ export class Bridge implements vscode.Disposable {
     if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify(m));
   }
 
-  private onBrowser(sock: WebSocket, m: BrowserToBridge): void {
+  private onBrowser(conn: BrowserConn, m: BrowserToBridge): void {
+    const sock = conn.sock;
     switch (m.type) {
-      case 'hello':
-        this.browsers = [...this.browsers.filter((b) => b !== sock), sock];
+      case 'hello': {
+        conn.name = m.browser || 'browser';
+        conn.version = m.version || 1;
+        if (m.instance) {
+          // The same browser reconnecting (service worker restart): drop the stale socket.
+          for (const old of this.browsers.filter((b) => b !== conn && b.instance === m.instance)) {
+            conn.lastUsed = Math.max(conn.lastUsed, old.lastUsed);
+            old.sock.terminate();
+          }
+          conn.instance = m.instance;
+        }
+        this.log.appendLine(`${conn.name} connected (protocol ${conn.version})`);
+        this.sendTo(sock, { type: 'welcome', version: PROTOCOL_VERSION, windows: 1 + this.peers.size });
         this.broadcast({ type: 'connection', connected: true });
         break;
+      }
       case 'focus':
-        this.focus = m.focus;
-        this.broadcast({ type: 'focus', focus: m.focus });
+        conn.focus = m.focus;
+        // v1 extensions don't say when they were used: treat every focus as new (last writer wins, as before).
+        this.used(conn, m.at ?? Date.now(), true);
         break;
       case 'visit':
+        this.used(conn, Date.now());
         this.broadcast({ type: 'visit', problem: m.problem });
         break;
       case 'verdict':
         this.broadcast({ type: 'verdict', update: m.update });
         break;
-      case 'icon': {
-        // Deliver to the most recently focused window only.
-        let target: WebSocket | null = null;
-        let best = this.lastFocus;
-        for (const [p, info] of this.peers) {
-          if (info.lastFocus > best) {
-            best = info.lastFocus;
-            target = p;
-          }
-        }
-        this.iconRoutes.set(m.requestId, target);
-        const ev: BridgeEvent = { type: 'icon', requestId: m.requestId, problem: m.problem, error: m.error };
-        if (target) this.sendTo(target, { type: 'event', ev });
-        else this.deliverLocal(ev);
+      case 'icon':
+        this.used(conn, Date.now());
+        this.routeAction(conn, m.requestId, { kind: 'import', problem: m.problem, error: m.error });
         break;
-      }
+      case 'action':
+        // A status query is just the popup opening, not a use of the browser.
+        if (m.action.kind !== 'status') this.used(conn, Date.now());
+        this.routeAction(conn, m.requestId, m.action);
+        break;
       case 'response': {
         const p = this.browserPending.get(m.id);
         if (!p) break;
@@ -232,11 +268,60 @@ export class Bridge implements vscode.Disposable {
     }
   }
 
+  /** Most recently used browser (ties: the one connected last). */
+  private current(): BrowserConn | null {
+    let best: BrowserConn | null = null;
+    for (const b of this.browsers) {
+      if (b.sock.readyState !== WebSocket.OPEN) continue;
+      if (!best || b.lastUsed > best.lastUsed || (b.lastUsed === best.lastUsed && b.connectedAt >= best.connectedAt)) best = b;
+    }
+    return best;
+  }
+
+  private used(conn: BrowserConn, at: number, focusChanged = false): void {
+    conn.lastUsed = Math.max(conn.lastUsed, at);
+    this.syncFocus(focusChanged ? conn : undefined);
+  }
+
+  /** VS Code shows the focus of the browser used last: tell it when that browser, or its focus, changes. */
+  private syncFocus(changed?: BrowserConn): void {
+    const cur = this.current();
+    if (!cur?.focus) return;
+    if (cur === this.focusFrom && changed !== cur) return;
+    // A browser says "used again" by re-sending the same focus: nothing new for VS Code then.
+    const json = JSON.stringify(cur.focus);
+    if (cur === this.focusFrom && json === this.focusJson) return;
+    this.focusFrom = cur;
+    this.focusJson = json;
+    this.focus = cur.focus;
+    this.broadcast({ type: 'focus', focus: cur.focus });
+  }
+
+  /** Popup actions go to the most recently focused VS Code window only; the ack goes back to the browser that asked. */
+  private routeAction(conn: BrowserConn, requestId: string, action: BrowserAction): void {
+    const now = Date.now();
+    for (const [id, r] of this.actionRoutes) if (now - r.at > 600000) this.actionRoutes.delete(id);
+    this.actionRoutes.set(requestId, { sock: conn.sock, at: now });
+    let target: WebSocket | null = null;
+    let best = this.lastFocus;
+    for (const [p, info] of this.peers) {
+      if (info.lastFocus > best) {
+        best = info.lastFocus;
+        target = p;
+      }
+    }
+    // Imports travel as `icon` events, which every cp2 version answers.
+    const ev: BridgeEvent = action.kind === 'import' ? { type: 'icon', requestId, problem: action.problem, error: action.error } : { type: 'action', requestId, action };
+    if (target) this.sendTo(target, { type: 'event', ev });
+    else this.deliverLocal(ev);
+  }
+
   private onPeer(sock: WebSocket, m: PeerToLeader): void {
     const info = this.peers.get(sock);
     if (!info) return;
     if (m.type === 'peerFocus') info.lastFocus = m.lastFocus;
-    else if (m.type === 'peerAck') this.ackBrowser(m.requestId, m.ok, m.message);
+    else if (m.type === 'peerAck') this.ackBrowser(m.requestId, m.ok, m.message, m.result);
+    else if (m.type === 'peerBrowsers') this.sendTo(sock, { type: 'peerResponse', id: m.id, ok: true, result: this.browserNames() });
     else if (m.type === 'peerRequest') {
       this.requestBrowser(m.op, m.args).then(
         (result) => this.sendTo(sock, { type: 'peerResponse', id: m.id, ok: true, result }),
@@ -251,7 +336,7 @@ export class Bridge implements vscode.Disposable {
   }
 
   private requestBrowser(op: BrowserRequest['op'], args: unknown): Promise<unknown> {
-    const b = this.browsers[this.browsers.length - 1];
+    const b = this.current()?.sock;
     if (!b) return Promise.reject(new Error('the browser extension is not connected'));
     const id = rid();
     const timeout = op === 'submit' ? 240000 : 40000;
@@ -265,9 +350,21 @@ export class Bridge implements vscode.Disposable {
     });
   }
 
-  private ackBrowser(requestId: string, ok: boolean, message: string): void {
-    this.iconRoutes.delete(requestId);
-    for (const b of this.browsers) this.sendTo(b, { type: 'ack', requestId, ok, message });
+  private ackBrowser(requestId: string, ok: boolean, message: string, result?: unknown): void {
+    const route = this.actionRoutes.get(requestId);
+    this.actionRoutes.delete(requestId);
+    const m: BridgeToBrowser = { type: 'ack', requestId, ok, message, ...(result !== undefined ? { result } : {}) };
+    // The browser that asked may have reconnected since: then whoever is connected gets it (ids are random).
+    if (route && route.sock.readyState === WebSocket.OPEN) this.sendTo(route.sock, m);
+    else for (const b of this.browsers) this.sendTo(b.sock, m);
+  }
+
+  /** Connected browsers, most recently used first. */
+  private browserNames(): string[] {
+    const sorted = [...this.browsers].sort((a, b) => b.lastUsed - a.lastUsed || b.connectedAt - a.connectedAt);
+    const names = sorted.map((b) => b.name);
+    // Two profiles of one browser: number them.
+    return names.map((n, i) => (names.filter((x) => x === n).length > 1 ? `${n} #${names.slice(0, i + 1).filter((x) => x === n).length}` : n));
   }
 
   // ---------------- peer ----------------
@@ -344,13 +441,29 @@ export class Bridge implements vscode.Disposable {
     });
   }
 
-  ack(requestId: string, ok: boolean, message: string): void {
-    if (this.role === 'leader') this.ackBrowser(requestId, ok, message);
-    else if (this.leader) this.sendTo(this.leader, { type: 'peerAck', requestId, ok, message });
+  ack(requestId: string, ok: boolean, message: string, result?: unknown): void {
+    if (this.role === 'leader') this.ackBrowser(requestId, ok, message, result);
+    else if (this.leader) this.sendTo(this.leader, { type: 'peerAck', requestId, ok, message, result });
   }
 
   state(): BridgeState {
-    return { connected: this.role === 'leader' ? this.browsers.length > 0 : this.connected, focus: this.focus, leader: this.role === 'leader' };
+    return { connected: this.role === 'leader' ? this.browsers.length > 0 : this.connected, focus: this.focus, leader: this.role === 'leader', browsers: this.role === 'leader' ? this.browserNames() : undefined };
+  }
+
+  /** Connected browsers, most recently used first (asks the leader window when this one is a peer). */
+  async connectedBrowsers(): Promise<string[]> {
+    if (this.role === 'leader') return this.browserNames();
+    const leader = this.leader;
+    if (!leader || leader.readyState !== WebSocket.OPEN) return [];
+    const id = rid();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.leaderPending.delete(id);
+        resolve([]);
+      }, 3000);
+      this.leaderPending.set(id, { resolve: (v) => resolve(Array.isArray(v) ? (v as string[]) : []), reject: () => resolve([]), timer });
+      this.sendTo(leader, { type: 'peerBrowsers', id });
+    });
   }
 
   async snippet(language: string, name: string): Promise<string | null> {
@@ -361,9 +474,12 @@ export class Bridge implements vscode.Disposable {
     return findSnippet(dirs, language, name);
   }
 
-  describe(): string {
+  async describe(): Promise<string> {
     const who = this.role === 'leader' ? `owns 127.0.0.1:${this.port()}` : this.role === 'peer' ? 'relaying through another VS Code window' : 'starting';
-    const br = this.state().connected ? 'browser connected' : 'browser NOT connected';
+    const names = await this.connectedBrowsers();
+    let br: string;
+    if (names.length) br = `browser${names.length > 1 ? 's' : ''} connected: ${names.join(', ')}${names.length > 1 ? ` (${names[0]} used last)` : ''}`;
+    else br = this.state().connected ? 'browser connected' : 'browser NOT connected';
     return `cp2-bridge: ${who}; ${br}${this.role === 'leader' ? `; ${this.peers.size} other window(s)` : ''}`;
   }
 
@@ -393,9 +509,9 @@ export function activate(ctx: vscode.ExtensionContext): void {
     vscode.window.onDidChangeWindowState((s) => bridge.onWindowFocus(s.focused)),
     vscode.commands.registerCommand(CMD_BRIDGE_REQUEST, (op: BrowserRequest['op'], args: unknown) => bridge.request(op, args)),
     vscode.commands.registerCommand(CMD_BRIDGE_STATE, () => bridge.state()),
-    vscode.commands.registerCommand(CMD_BRIDGE_ACK, (requestId: string, ok: boolean, message: string) => bridge.ack(requestId, ok, message)),
+    vscode.commands.registerCommand(CMD_BRIDGE_ACK, (requestId: string, ok: boolean, message: string, result?: unknown) => bridge.ack(requestId, ok, message, result)),
     vscode.commands.registerCommand(CMD_BRIDGE_SNIPPET, (language: string, name: string) => bridge.snippet(language, name)),
-    vscode.commands.registerCommand('cp2bridge.status', () => vscode.window.showInformationMessage(bridge.describe())),
+    vscode.commands.registerCommand('cp2bridge.status', async () => vscode.window.showInformationMessage(await bridge.describe())),
   );
   void bridge.start();
 }
